@@ -81,6 +81,8 @@ router.get(
     const savedSentences = (narration?.requestSettings as { sentences?: SentenceRecording[] } | null)?.sentences;
     const useSaved = narration?.contentRevisionId === contentRevision?.id && savedSentences;
     const sentenceState = contentRevision && !useSaved ? await sentenceAudioState(prisma, context.item.id, contentRevision.text, contentRevision.sourceLanguage, narration?.voiceId ?? config.elevenLabs.defaultVoiceId, ends) : null;
+    const activeSentences = (alignment?.contentRevisionId === contentRevision?.id ? alignment?.sentences : []) as Array<{ id: string; charStart: number; charEnd: number }>;
+    const explanations = contentRevision ? await prisma.sentenceExplanation.findMany({ where: { contentRevisionId: contentRevision.id } }) : [];
     return res.json({
       text: {
         id: context.item.id,
@@ -90,6 +92,10 @@ router.get(
         latestNarrationJobId: latestJob?.id ?? null,
         sentenceEndOffsets: ends,
         sentences: useSaved || sentenceState?.sentences || [],
+        sentenceExplanations: activeSentences.flatMap(sentence => {
+          const saved = explanations.find(item => item.charStart === sentence.charStart && item.charEnd === sentence.charEnd);
+          return saved ? [{ sentenceId: sentence.id, charStart: sentence.charStart, charEnd: sentence.charEnd, explanation: saved.explanation }] : [];
+        }),
         timingRepairAvailable: Boolean(narration && alignment?.status === 'NEEDS_REVIEW'),
         activeVocabularyJobId: vocabularyJob?.id ?? null,
         contentRevision,
@@ -161,6 +167,36 @@ router.put('/admin/lessons/:lessonId/texts/:textId/sentences', authenticate, run
     await saveSentencePlan(tx, revision, parsed.data.sentenceEndOffsets);
   });
   return res.json({ saved: true });
+}));
+
+router.put('/admin/lessons/:lessonId/texts/:textId/sentences/:sentenceId/explanation', authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const parsed = z.object({
+    contentRevisionId: z.string().min(1), expectedDraftVersion: z.number().int().positive(),
+    sentenceId: z.string().regex(/^sentence-\d+$/), explanation: z.string().max(5000),
+  }).strict().safeParse(req.body);
+  if (!parsed.success || parsed.data.sentenceId !== req.params.sentenceId)
+    return res.status(400).json({ message: 'Provide a current sentence and explanation (up to 5000 characters).' });
+  const context = await loadTextContext(req.params.lessonId, req.params.textId);
+  if (!context) return res.status(404).json({ message: 'Text not found' });
+  const result = await prisma.$transaction(async tx => {
+    await lockText(tx, context.item.id);
+    const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: context.item.id } });
+    if (workspace.currentContentRevisionId !== parsed.data.contentRevisionId || workspace.draftVersion !== parsed.data.expectedDraftVersion)
+      throw new ReaderReleaseError(409, 'The text changed. Reload before saving the explanation.');
+    const alignment = workspace.currentAlignmentId ? await tx.textAlignment.findFirst({ where: { id: workspace.currentAlignmentId, textId: context.item.id, contentRevisionId: parsed.data.contentRevisionId } }) : null;
+    const sentences = (alignment?.sentences ?? []) as Array<{ id: string; charStart: number; charEnd: number }>;
+    const sentence = sentences.find(item => item.id === parsed.data.sentenceId);
+    if (!sentence) throw new ReaderReleaseError(422, 'Sentence changed. Reload before saving the explanation.');
+    const key = { contentRevisionId_charStart_charEnd: { contentRevisionId: parsed.data.contentRevisionId, charStart: sentence.charStart, charEnd: sentence.charEnd } };
+    const explanation = parsed.data.explanation.trim();
+    if (!explanation) {
+      await tx.sentenceExplanation.deleteMany({ where: key.contentRevisionId_charStart_charEnd });
+      return null;
+    }
+    return tx.sentenceExplanation.upsert({ where: key, create: { ...key.contentRevisionId_charStart_charEnd, explanation }, update: { explanation } });
+  });
+  return res.json({ sentenceId: parsed.data.sentenceId, explanation: result?.explanation ?? null });
 }));
 
 const narrationJobSchema = z.object({
