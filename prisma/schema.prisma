@@ -294,8 +294,23 @@ model TextContentRevision {
 
   narrations   TextNarration[]
   alignments   TextAlignment[]
+  sentenceExplanations SentenceExplanation[]
 
   @@unique([textId, sequence])
+}
+
+// Admin-only annotations anchored to exact spans of a source revision, not
+// an alignment's recyclable sentence-N index or a spoken recording.
+model SentenceExplanation {
+  id                String @id @default(cuid())
+  contentRevisionId String
+  contentRevision   TextContentRevision @relation(fields: [contentRevisionId], references: [id], onDelete: Cascade)
+  charStart         Int
+  charEnd           Int
+  explanation       String @db.Text
+  updatedAt         DateTime @updatedAt
+
+  @@unique([contentRevisionId, charStart, charEnd])
 }
 
 enum AudioAssetKind {
