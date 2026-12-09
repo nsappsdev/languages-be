@@ -6,11 +6,11 @@ import { prisma } from '../lib/prisma';
 import { ReaderReleaseError } from '../lib/readerRelease';
 import { lockLesson } from '../lib/authoringTransaction';
 import { saveContentRevisionInTransaction } from '../lib/textWorkspaces';
+import { lessonTextSchema, LessonTextLimitError } from '../lib/lessonTextLimit';
 
 const router = Router();
-const textSchema = z.string().min(1).max(5000).refine(text => text.trim().length > 0, 'Text cannot be blank');
 const metadata = z.object({ title: z.string().trim().min(2).max(300), description: z.string().max(5000).nullable().optional() });
-const createSchema = metadata.extend({ items: z.array(z.object({ text: textSchema }).strict()).min(1).max(100) }).strict();
+const createSchema = metadata.extend({ items: z.array(z.object({ text: lessonTextSchema }).strict()).min(1).max(100) }).strict();
 // Existing text is edited only through content-revisions; this list controls order.
 const updateSchema = metadata.partial().extend({ items: z.array(z.object({ id: z.string().min(1) }).strict()).min(1).max(100).optional() }).strict();
 const itemSelect = { id: true, lessonId: true, order: true, textWorkspace: { select: { currentContentRevisionId: true } } } satisfies Prisma.LessonItemSelect;
@@ -31,6 +31,7 @@ const run = (fn: (req: AuthenticatedRequest, res: Response) => Promise<unknown>)
     if (req.user?.role !== 'admin') { res.status(403).json({ message: 'Admin access required. Use the learner reader API.' }); return; }
     void fn(req, res).catch(error => {
       if (error instanceof ReaderReleaseError) return res.status(error.status).json({ message: error.message, ...error.details });
+      if (error instanceof LessonTextLimitError) return res.status(400).json({ message: error.message });
       console.error('Lesson authoring failed', error);
       res.status(500).json({ message: 'Unable to save lesson' });
     });
@@ -99,7 +100,7 @@ router.patch('/lessons/:id', authenticate, run(async (req, res) => {
   return res.json({ lesson });
 }));
 router.post('/lessons/:lessonId/items', authenticate, run(async (req, res) => {
-  const parsed = z.object({ text: textSchema }).strict().safeParse(req.body);
+  const parsed = z.object({ text: lessonTextSchema }).strict().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ message: 'Provide the new text' });
   const item = await prisma.$transaction(async tx => {
     await lockLesson(tx, req.params.lessonId);

@@ -221,6 +221,7 @@ model AppSettings {
   translationLetterSpacingMin Float    @default(-0.2)
   translationLetterSpacingMax Float    @default(0.8)
   wordRepetitionPauseMs       Int      @default(800)
+  maxLessonTextCharacters     Int      @default(5000)
   updatePolicyEnabled         Boolean  @default(false)
   latestAndroidBuildNumber    Int      @default(0)
   minAndroidBuildNumber       Int      @default(0)

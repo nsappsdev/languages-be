@@ -67,6 +67,60 @@ describe('reader font library and global lesson appearance',()=>{
     assert.equal((await api('/settings','PATCH',{translationLetterSpacingMax:-1})).status,400);
     assert.equal((await api('/settings')).body.settings.translationFontMinSize,6);
   });
+  it('saves app versions independently of a broken appearance and still validates version bounds', async () => {
+    const current = await prisma.appSettings.findUniqueOrThrow({ where: { id: 'global' } });
+    const font = await prisma.readerFont.findUniqueOrThrow({ where: { id: fontId } });
+    try {
+      // Simulate an unavailable selected font and invalid bounds from old settings.
+      await prisma.readerFont.update({ where: { id: fontId }, data: { archivedAt: new Date() } });
+      await prisma.appSettings.update({
+        where: { id: 'global' },
+        data: { mainTextFontId: fontId, translationFontMinSize: 10, translationFontMaxSize: 6 },
+      });
+      const saved = await api('/settings', 'PATCH', { latestAndroidBuildNumber: 44, minAndroidBuildNumber: 43 });
+      assert.equal(saved.status, 200);
+      assert.equal(saved.body.settings.latestAndroidBuildNumber, 44);
+      assert.equal(saved.body.settings.minAndroidBuildNumber, 43);
+      assert.equal(saved.body.settings.mainTextFontId, fontId);
+      assert.equal(saved.body.settings.translationFontMinSize, 10);
+      assert.equal((await api('/settings', 'PATCH', { latestAndroidBuildNumber: 42 })).status, 400);
+      assert.equal((await api('/settings', 'PATCH', { mainTextFontId: fontId })).status, 400);
+    } finally {
+      await prisma.readerFont.update({ where: { id: fontId }, data: { archivedAt: font.archivedAt } });
+      await prisma.appSettings.update({
+        where: { id: 'global' },
+        data: {
+          mainTextFontId: current.mainTextFontId,
+          translationFontMinSize: current.translationFontMinSize,
+          translationFontMaxSize: current.translationFontMaxSize,
+          latestAndroidBuildNumber: current.latestAndroidBuildNumber,
+          minAndroidBuildNumber: current.minAndroidBuildNumber,
+        },
+      });
+    }
+  });
+  it('round-trips Deep Learning playback options and rejects them for other modes', async () => {
+    const current: Array<{ id: string }> = (await api('/settings')).body.settings.readingModes;
+    const readingModes = current.map(mode => mode.id === 'deep_learning'
+      ? { ...mode, playbackOrder: 'sentence_first', repeatSentenceAfterWordPractice: false }
+      : mode);
+    const invalidOrder = readingModes.map(mode => mode.id === 'deep_learning' ? { ...mode, playbackOrder: 'unknown' } : mode);
+    const invalidMode = readingModes.map(mode => mode.id === 'teaching' ? { ...mode, repeatSentenceAfterWordPractice: false } : mode);
+    assert.equal((await api('/settings', 'PATCH', { readingModes: invalidOrder })).status, 400);
+    assert.equal((await api('/settings', 'PATCH', { readingModes: invalidMode })).status, 400);
+    assert.equal((await api('/settings', 'PATCH', { readingModes }, learnerToken)).status, 403);
+
+    try {
+      const saved = await api('/settings', 'PATCH', { readingModes });
+      assert.equal(saved.status, 200);
+      assert.deepEqual(saved.body.settings.readingModes, readingModes);
+      const read = await api('/settings');
+      assert.equal(read.status, 200);
+      assert.deepEqual(read.body.settings.readingModes, readingModes);
+    } finally {
+      assert.equal((await api('/settings', 'PATCH', { readingModes: current })).status, 200);
+    }
+  });
   it('renames and archives unused fonts, preserves cached-download URLs, and rejects archived selections',async()=>{
     assert.equal((await api('/settings','PATCH',{mainTextFontId:null,translationFontId:null})).status,200);
     assert.equal((await api(`/admin/reader-fonts/${fontId}`,'PATCH',{label:'Updated Armenian face',archived:true})).status,200);

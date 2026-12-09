@@ -4,6 +4,7 @@ import { authenticate, AuthenticatedRequest } from '../middleware/authenticate';
 import { prisma } from '../lib/prisma';
 import { fontBytes, lockSettings, settingsDto } from '../lib/readerFonts';
 import { ReaderReleaseError } from '../lib/readerRelease';
+import { MAX_LESSON_TEXT_LIMIT } from '../lib/lessonTextLimit';
 
 const router = Router();
 
@@ -66,6 +67,8 @@ const readingModeSchema = z
     unknownWordRepetitions: z.number().int().min(1).max(20).optional(),
     repeatSentenceWhenUnknownCountAtLeast: z.number().int().min(1).max(20).optional(),
     sentenceRepetitions: z.number().int().min(1).max(20).optional(),
+    repeatSentenceAfterWordPractice: z.boolean().optional(),
+    playbackOrder: z.enum(['word_practice_first', 'sentence_first']).optional(),
   })
   .superRefine((mode, ctx) => {
     if (mode.id === 'introduction' && mode.unknownWordRepetitions !== undefined) {
@@ -99,6 +102,12 @@ const readingModeSchema = z
           message: 'Deep Learning requires sentenceRepetitions',
         });
       }
+    } else if (mode.repeatSentenceAfterWordPractice !== undefined || mode.playbackOrder !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [mode.playbackOrder !== undefined ? 'playbackOrder' : 'repeatSentenceAfterWordPractice'],
+        message: 'Sentence playback options apply only to Deep Learning',
+      });
     }
   });
 
@@ -120,6 +129,7 @@ const settingsFieldsSchema = z.object({
   translationLetterSpacingMin: z.number().min(-2).max(4).optional(),
   translationLetterSpacingMax: z.number().min(-2).max(4).optional(),
   wordRepetitionPauseMs: z.number().int().min(0).max(3000).optional(),
+  maxLessonTextCharacters: z.number().int().min(1).max(MAX_LESSON_TEXT_LIMIT).optional(),
   updatePolicyEnabled: z.boolean().optional(),
   latestAndroidBuildNumber: z.number().int().min(0).optional(),
   minAndroidBuildNumber: z.number().int().min(0).optional(),
@@ -129,50 +139,23 @@ const settingsFieldsSchema = z.object({
   iosStoreUrl: z.string().trim().url().or(z.literal('')).optional(),
   updateMessage: z.string().trim().min(1).max(240).optional(),
 });
+const SETTINGS_BOUND_PAIRS = [
+  ['translationFontMinSize', 'translationFontMaxSize'],
+  ['translationLetterSpacingMin', 'translationLetterSpacingMax'],
+  ['minAndroidBuildNumber', 'latestAndroidBuildNumber'],
+  ['minIosBuildNumber', 'latestIosBuildNumber'],
+] as const;
 const updateSettingsSchema = settingsFieldsSchema.superRefine((settings, ctx) => {
-  if (
-    settings.translationFontMinSize !== undefined &&
-    settings.translationFontMaxSize !== undefined &&
-    settings.translationFontMaxSize < settings.translationFontMinSize
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['translationFontMaxSize'],
-      message: 'translationFontMaxSize must be greater than or equal to translationFontMinSize',
-    });
-  }
-  if (
-    settings.translationLetterSpacingMin !== undefined &&
-    settings.translationLetterSpacingMax !== undefined &&
-    settings.translationLetterSpacingMax < settings.translationLetterSpacingMin
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['translationLetterSpacingMax'],
-      message: 'translationLetterSpacingMax must be greater than or equal to translationLetterSpacingMin',
-    });
-  }
-  if (
-    settings.minAndroidBuildNumber !== undefined &&
-    settings.latestAndroidBuildNumber !== undefined &&
-    settings.minAndroidBuildNumber > settings.latestAndroidBuildNumber
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['minAndroidBuildNumber'],
-      message: 'minAndroidBuildNumber must be less than or equal to latestAndroidBuildNumber',
-    });
-  }
-  if (
-    settings.minIosBuildNumber !== undefined &&
-    settings.latestIosBuildNumber !== undefined &&
-    settings.minIosBuildNumber > settings.latestIosBuildNumber
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['minIosBuildNumber'],
-      message: 'minIosBuildNumber must be less than or equal to latestIosBuildNumber',
-    });
+  for (const [minimum, maximum] of SETTINGS_BOUND_PAIRS) {
+    const min = settings[minimum];
+    const max = settings[maximum];
+    if (min !== undefined && max !== undefined && min > max) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [minimum],
+        message: `${minimum} must be less than or equal to ${maximum}`,
+      });
+    }
   }
   if (!settings.readingModes) return;
   const ids = new Set(settings.readingModes.map((mode) => mode.id));
@@ -220,11 +203,17 @@ router.patch('/settings', authenticate, async (req: AuthenticatedRequest, res) =
       const { expectedUpdatedAt, ...changes } = parsed.data;
       if (expectedUpdatedAt && current.updatedAt.toISOString() !== expectedUpdatedAt)
         throw new ReaderReleaseError(409, 'Settings changed in another session. Reload the settings before saving.');
-      // Validate the merged settings so one-field PATCHes cannot bypass bounds.
-      const merged = updateSettingsSchema.safeParse({ ...Object.fromEntries(Object.keys(current).filter(key => key in settingsFieldsSchema.shape).map(key => [key, current[key as keyof typeof current]])), ...changes });
+      // A partial update must respect the saved counterparts of any bounds it changes.
+      const settingsToValidate = { ...changes };
+      for (const [minimum, maximum] of SETTINGS_BOUND_PAIRS) {
+        if (changes[minimum] === undefined && changes[maximum] === undefined) continue;
+        settingsToValidate[minimum] = changes[minimum] ?? current[minimum];
+        settingsToValidate[maximum] = changes[maximum] ?? current[maximum];
+      }
+      const merged = updateSettingsSchema.safeParse(settingsToValidate);
       if (!merged.success) throw new ReaderReleaseError(400, merged.error.issues[0]?.message ?? 'Invalid settings');
       for (const [field, capability] of [['mainTextFontId', 'supportsEnglish'], ['translationFontId', 'supportsArmenian']] as const) {
-        const id = changes[field] === undefined ? current[field] : changes[field];
+        const id = changes[field];
         if (!id) continue;
         const font = await tx.readerFont.findUnique({ where: { id } });
         if (!font || font.archivedAt || !fontBytes(font) || !font[capability])

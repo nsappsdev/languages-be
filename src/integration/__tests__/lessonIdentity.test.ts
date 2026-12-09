@@ -56,4 +56,40 @@ describe('transactional lesson creation and stable ordered text identities', () 
     const read = await fetch(server.baseUrl + '/api/lessons/' + lesson.id, { headers: { authorization: `Bearer ${token}` } });
     assert.equal((await read.json() as any).lesson.items[0].text, 'New authoritative text.');
   });
+  it('uses the saved character limit for creating, adding, and editing texts', async () => {
+    const text = 'Test phrase. '.repeat(461) + 'Finish.';
+    assert.equal(text.length, 6000);
+    const createInput = { title: 'Long lesson text', items: [{ text: 'Short text.' }, { text }] };
+    const initial = await api('/settings', 'GET', undefined);
+    assert.equal(initial.body.settings.maxLessonTextCharacters, 5000);
+    const rejected = await api('/lessons', 'POST', createInput);
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.body.message, /5000 characters/);
+    assert.equal(await prisma.lesson.count({ where: { title: createInput.title } }), 0);
+    assert.equal((await api('/settings', 'PATCH', { maxLessonTextCharacters: 20_001 })).status, 400);
+
+    try {
+      const raised = await api('/settings', 'PATCH', { maxLessonTextCharacters: 6000 });
+      assert.equal(raised.status, 200);
+      assert.equal(raised.body.settings.maxLessonTextCharacters, 6000);
+      const created = await api('/lessons', 'POST', createInput);
+      assert.equal(created.status, 201);
+      const lesson = created.body.lesson;
+      assert.equal(lesson.items[1].text, text);
+
+      const itemPath = `/lessons/${lesson.id}/items`;
+      assert.equal((await api(itemPath, 'POST', { text })).status, 201);
+      assert.equal((await api(itemPath, 'POST', { text: text + 'x' })).status, 400);
+      const revisionPath = `/admin/lessons/${lesson.id}/texts/${lesson.items[0].id}/content-revisions`;
+      assert.equal((await api(revisionPath, 'POST', { text })).status, 201);
+
+      assert.equal((await api('/settings', 'PATCH', { maxLessonTextCharacters: 5000 })).status, 200);
+      assert.equal((await api(revisionPath, 'POST', { text })).status, 200, 'an unchanged saved text stays usable');
+      assert.equal((await api(revisionPath, 'POST', { text: text.replace('Finish.', 'Edited.') })).status, 400);
+      const read = await api(`/lessons/${lesson.id}`, 'GET', undefined);
+      assert.equal(read.body.lesson.items[0].text, text);
+    } finally {
+      await api('/settings', 'PATCH', { maxLessonTextCharacters: initial.body.settings.maxLessonTextCharacters });
+    }
+  });
 });
