@@ -1,5 +1,6 @@
 import swaggerJsdoc from 'swagger-jsdoc';
 import { config } from '../config';
+import { MAX_LESSON_TEXT_LIMIT } from '../lib/lessonTextLimit';
 
 const definition = {
   openapi: '3.0.3',
@@ -42,7 +43,10 @@ const definition = {
         type: 'object',
         required: [ 'text' ],
         additionalProperties: false,
-        properties: { text: { type: 'string', minLength: 1, maxLength: 5000 } }
+        properties: { text: {
+          type: 'string', minLength: 1, maxLength: MAX_LESSON_TEXT_LIMIT,
+          description: 'The effective limit comes from maxLessonTextCharacters in Settings.',
+        } }
       },
       LessonRequest: {
         type: 'object',

@@ -1,0 +1,1 @@
+ALTER TABLE "AppSettings" ADD COLUMN "maxLessonTextCharacters" INTEGER NOT NULL DEFAULT 5000;

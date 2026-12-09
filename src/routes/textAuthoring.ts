@@ -15,6 +15,7 @@ import { splitSentences } from '../lib/sentenceSegmentation';
 import { sentenceAudioState, SentenceRecording } from '../lib/sentenceNarration';
 import { saveSentencePlan } from '../lib/textMap';
 import { refreshDraftTimings } from '../lib/draftTimingRepair';
+import { lessonTextSchema, LessonTextLimitError } from '../lib/lessonTextLimit';
 
 const router = Router();
 const run = (handler: (req: AuthenticatedRequest, res: Response) => Promise<unknown>) =>
@@ -42,6 +43,7 @@ async function loadTextContext(lessonId: string, textId: string) {
 
 function errorResponse(res: Response, error: unknown) {
   if (error instanceof ReaderReleaseError) return res.status(error.status).json({ message: error.message, ...error.details });
+  if (error instanceof LessonTextLimitError) return res.status(400).json({ message: error.message });
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') return res.status(409).json({ message: 'Text changed while saving. Reload and try again.' });
   if (error instanceof TextWorkspaceError) {
     return res.status(404).json({ message: error.message, code: error.code });
@@ -118,7 +120,7 @@ router.get(
 );
 
 const contentRevisionSchema = z.object({
-  text: z.string().min(1).max(5000).refine(text => text.trim().length > 0),
+  text: lessonTextSchema,
   sourceLanguage: z.string().min(2).max(10).default('en'),
 });
 

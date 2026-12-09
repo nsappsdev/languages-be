@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { lockText } from './authoringTransaction';
 import { ensureTextMap } from './textMap';
+import { assertLessonTextLength } from './lessonTextLimit';
 
 export async function ensureWorkspace(prisma: PrismaClient, textId: string) {
   const workspace = await prisma.textWorkspace.findUniqueOrThrow({ where: { textId } });
@@ -31,6 +32,7 @@ export async function saveContentRevisionInTransaction(tx: Prisma.TransactionCli
   if (latest && latest.textSha256 === textSha256 && latest.sourceLanguage === params.sourceLanguage) {
     return { revision: latest, isNoOp: true, workspace: await ensureTextMap(tx, params.textId) };
   }
+  await assertLessonTextLength(tx, params.text);
   const last = await tx.textContentRevision.findFirst({ where: { textId: params.textId }, orderBy: { sequence: 'desc' } });
   const revision = await tx.textContentRevision.create({ data: {
     textId: params.textId, sequence: (last?.sequence ?? 0) + 1, text: params.text, textSha256,
