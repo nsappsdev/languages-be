@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { authenticate, AuthenticatedRequest } from '../middleware/authenticate';
 import { prisma } from '../lib/prisma';
@@ -11,32 +12,8 @@ const router = Router();
 const SETTINGS_ID = 'global';
 
 const REPETITION_OPTIONS = [3, 5, 20] as const;
-const READING_MODE_IDS = ['introduction', 'teaching', 'deep_learning'] as const;
-
-const DEFAULT_READING_MODES = [
-  {
-    id: 'introduction',
-    enabled: true,
-    displayName: 'Introduction',
-    order: 0,
-  },
-  {
-    id: 'teaching',
-    enabled: true,
-    displayName: 'Teaching',
-    order: 1,
-    unknownWordRepetitions: 5,
-  },
-  {
-    id: 'deep_learning',
-    enabled: true,
-    displayName: 'Deep Learning',
-    order: 2,
-    unknownWordRepetitions: 5,
-    repeatSentenceWhenUnknownCountAtLeast: 2,
-    sentenceRepetitions: 2,
-  },
-] as const;
+// Mobile uses the legacy deep_learning ID for Read and teaching for Deep Learning.
+const READING_MODE_IDS = ['introduction', 'deep_learning', 'teaching'] as const;
 
 const MAIN_FONT_OPTIONS = [
   'System',
@@ -58,58 +35,25 @@ const TRANSLATION_FONT_OPTIONS = [
   'Georgia',
 ] as const;
 
-const readingModeSchema = z
-  .object({
-    id: z.enum(READING_MODE_IDS),
-    enabled: z.boolean(),
-    displayName: z.string().trim().min(1).max(40),
-    order: z.number().int().min(0).max(20),
-    unknownWordRepetitions: z.number().int().min(1).max(20).optional(),
-    repeatSentenceWhenUnknownCountAtLeast: z.number().int().min(1).max(20).optional(),
-    sentenceRepetitions: z.number().int().min(1).max(20).optional(),
+const modeFields = z.object({
+  enabled: z.boolean(),
+  displayName: z.string().trim().min(1).max(40),
+  order: z.number().int().min(0).max(20),
+  unknownWordEffectTypeId: z.string().min(1).max(128).optional(),
+}).strict();
+const repeatCount = z.number().int().min(1).max(20);
+const readingModeSchema = z.discriminatedUnion('id', [
+  modeFields.extend({ id: z.literal('introduction') }),
+  modeFields.extend({ id: z.literal('deep_learning') }),
+  modeFields.extend({
+    id: z.literal('teaching'),
+    unknownWordRepetitions: repeatCount,
+    repeatSentenceWhenUnknownCountAtLeast: repeatCount,
+    sentenceRepetitions: repeatCount,
     repeatSentenceAfterWordPractice: z.boolean().optional(),
     playbackOrder: z.enum(['word_practice_first', 'sentence_first']).optional(),
-  })
-  .superRefine((mode, ctx) => {
-    if (mode.id === 'introduction' && mode.unknownWordRepetitions !== undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['unknownWordRepetitions'],
-        message: 'Introduction does not repeat unknown words',
-      });
-    }
-
-    if ((mode.id === 'teaching' || mode.id === 'deep_learning') && !mode.unknownWordRepetitions) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['unknownWordRepetitions'],
-        message: 'This reading mode requires unknownWordRepetitions',
-      });
-    }
-
-    if (mode.id === 'deep_learning') {
-      if (!mode.repeatSentenceWhenUnknownCountAtLeast) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['repeatSentenceWhenUnknownCountAtLeast'],
-          message: 'Deep Learning requires an unknown-word sentence threshold',
-        });
-      }
-      if (!mode.sentenceRepetitions) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['sentenceRepetitions'],
-          message: 'Deep Learning requires sentenceRepetitions',
-        });
-      }
-    } else if (mode.repeatSentenceAfterWordPractice !== undefined || mode.playbackOrder !== undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: [mode.playbackOrder !== undefined ? 'playbackOrder' : 'repeatSentenceAfterWordPractice'],
-        message: 'Sentence playback options apply only to Deep Learning',
-      });
-    }
-  });
+  }),
+]);
 
 const settingsFieldsSchema = z.object({
   readingModes: z.array(readingModeSchema).length(3).optional(),
@@ -171,11 +115,15 @@ const updateSettingsSchema = settingsFieldsSchema.superRefine((settings, ctx) =>
 });
 
 
-router.get('/settings', authenticate, async (req: AuthenticatedRequest, res) => {
+function isModeObject(mode: Prisma.JsonValue): mode is Prisma.JsonObject {
+  return mode !== null && typeof mode === 'object' && !Array.isArray(mode);
+}
+
+router.get('/settings', authenticate, async (_req, res) => {
   try {
     const settings = await prisma.appSettings.upsert({
       where: { id: SETTINGS_ID },
-      create: { id: SETTINGS_ID, readingModes: DEFAULT_READING_MODES },
+      create: { id: SETTINGS_ID },
       update: {},
     });
     res.setHeader('Cache-Control', 'private, no-store');
@@ -212,6 +160,20 @@ router.patch('/settings', authenticate, async (req: AuthenticatedRequest, res) =
       }
       const merged = updateSettingsSchema.safeParse(settingsToValidate);
       if (!merged.success) throw new ReaderReleaseError(400, merged.error.issues[0]?.message ?? 'Invalid settings');
+      if (changes.readingModes) {
+        // Older admin clients can save reading modes without sending the effect field.
+        const storedModes = Array.isArray(current.readingModes) ? current.readingModes.filter(isModeObject) : [];
+        for (const mode of changes.readingModes) {
+          const previous = storedModes.find(stored => stored.id === mode.id)?.unknownWordEffectTypeId;
+          if (mode.unknownWordEffectTypeId === undefined && typeof previous === 'string') {
+            mode.unknownWordEffectTypeId = previous;
+          }
+        }
+        const ids = [...new Set(changes.readingModes.flatMap(mode => mode.unknownWordEffectTypeId ? [mode.unknownWordEffectTypeId] : []))];
+        if (ids.length && await tx.effectType.count({ where: { id: { in: ids } } }) !== ids.length) {
+          throw new ReaderReleaseError(400, 'Choose an existing effect type for each reading mode.');
+        }
+      }
       for (const [field, capability] of [['mainTextFontId', 'supportsEnglish'], ['translationFontId', 'supportsArmenian']] as const) {
         const id = changes[field];
         if (!id) continue;
@@ -239,6 +201,5 @@ export const SETTINGS_FONT_OPTIONS = {
 };
 
 export const SETTINGS_REPETITION_OPTIONS = REPETITION_OPTIONS;
-export const SETTINGS_READING_MODES = DEFAULT_READING_MODES;
 
 export { router as settingsRouter };

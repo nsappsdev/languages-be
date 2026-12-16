@@ -101,13 +101,15 @@ describe('reader font library and global lesson appearance',()=>{
   });
   it('round-trips Deep Learning playback options and rejects them for other modes', async () => {
     const current: Array<{ id: string }> = (await api('/settings')).body.settings.readingModes;
-    const readingModes = current.map(mode => mode.id === 'deep_learning'
-      ? { ...mode, playbackOrder: 'sentence_first', repeatSentenceAfterWordPractice: false }
+    const readingModes = current.map(mode => mode.id === 'teaching'
+      ? { ...mode, unknownWordRepetitions: 7, playbackOrder: 'sentence_first', repeatSentenceAfterWordPractice: false }
       : mode);
-    const invalidOrder = readingModes.map(mode => mode.id === 'deep_learning' ? { ...mode, playbackOrder: 'unknown' } : mode);
-    const invalidMode = readingModes.map(mode => mode.id === 'teaching' ? { ...mode, repeatSentenceAfterWordPractice: false } : mode);
+    const invalidOrder = readingModes.map(mode => mode.id === 'teaching' ? { ...mode, playbackOrder: 'unknown' } : mode);
     assert.equal((await api('/settings', 'PATCH', { readingModes: invalidOrder })).status, 400);
-    assert.equal((await api('/settings', 'PATCH', { readingModes: invalidMode })).status, 400);
+    for (const field of [{ repeatSentenceAfterWordPractice: false }, { unknownWordRepetitions: 3 }, { playbackOrder: 'sentence_first' }]) {
+      const invalidMode = readingModes.map(mode => mode.id === 'deep_learning' ? { ...mode, ...field } : mode);
+      assert.equal((await api('/settings', 'PATCH', { readingModes: invalidMode })).status, 400);
+    }
     assert.equal((await api('/settings', 'PATCH', { readingModes }, learnerToken)).status, 403);
 
     try {
@@ -117,6 +119,9 @@ describe('reader font library and global lesson appearance',()=>{
       const read = await api('/settings');
       assert.equal(read.status, 200);
       assert.deepEqual(read.body.settings.readingModes, readingModes);
+      const learnerRead = await api('/settings', 'GET', undefined, learnerToken);
+      assert.equal(learnerRead.status, 200);
+      assert.deepEqual(learnerRead.body.settings.readingModes, readingModes);
     } finally {
       assert.equal((await api('/settings', 'PATCH', { readingModes: current })).status, 200);
     }

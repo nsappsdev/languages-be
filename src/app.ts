@@ -15,6 +15,7 @@ import { adminAudioAssetsRouter } from './routes/adminAudioAssets';
 import { readerRouter } from './routes/reader';
 import { vocabularyLibraryRouter } from './routes/vocabularyLibrary';
 import { readerFontsRouter } from './routes/readerFonts';
+import { effectTypesRouter } from './routes/effectTypes';
 
 export function createApp() {
   const app = express();
@@ -44,6 +45,7 @@ export function createApp() {
   app.use('/api', readerRouter);
   app.use('/api', vocabularyLibraryRouter);
   app.use('/api', readerFontsRouter);
+  app.use('/api/admin/effect-types', effectTypesRouter);
 
   return app;
 }
