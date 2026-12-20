@@ -96,7 +96,8 @@ router.get(
         sentences: useSaved || sentenceState?.sentences || [],
         sentenceExplanations: activeSentences.flatMap(sentence => {
           const saved = explanations.find(item => item.charStart === sentence.charStart && item.charEnd === sentence.charEnd);
-          return saved ? [{ sentenceId: sentence.id, charStart: sentence.charStart, charEnd: sentence.charEnd, explanation: saved.explanation }] : [];
+          return saved ? [{ sentenceId: sentence.id, charStart: sentence.charStart, charEnd: sentence.charEnd,
+            explanation: saved.explanation, showToLearners: saved.showToLearners }] : [];
         }),
         timingRepairAvailable: Boolean(narration && alignment?.status === 'NEEDS_REVIEW'),
         activeVocabularyJobId: vocabularyJob?.id ?? null,
@@ -176,6 +177,7 @@ router.put('/admin/lessons/:lessonId/texts/:textId/sentences/:sentenceId/explana
   const parsed = z.object({
     contentRevisionId: z.string().min(1), expectedDraftVersion: z.number().int().positive(),
     sentenceId: z.string().regex(/^sentence-\d+$/), explanation: z.string().max(5000),
+    showToLearners: z.boolean().default(false),
   }).strict().safeParse(req.body);
   if (!parsed.success || parsed.data.sentenceId !== req.params.sentenceId)
     return res.status(400).json({ message: 'Provide a current sentence and explanation (up to 5000 characters).' });
@@ -196,9 +198,10 @@ router.put('/admin/lessons/:lessonId/texts/:textId/sentences/:sentenceId/explana
       await tx.sentenceExplanation.deleteMany({ where: key.contentRevisionId_charStart_charEnd });
       return null;
     }
-    return tx.sentenceExplanation.upsert({ where: key, create: { ...key.contentRevisionId_charStart_charEnd, explanation }, update: { explanation } });
+    const data = { explanation, showToLearners: parsed.data.showToLearners };
+    return tx.sentenceExplanation.upsert({ where: key, create: { ...key.contentRevisionId_charStart_charEnd, ...data }, update: data });
   });
-  return res.json({ sentenceId: parsed.data.sentenceId, explanation: result?.explanation ?? null });
+  return res.json({ sentenceId: parsed.data.sentenceId, explanation: result?.explanation ?? null, showToLearners: result?.showToLearners ?? false });
 }));
 
 const narrationJobSchema = z.object({

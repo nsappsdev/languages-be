@@ -67,8 +67,14 @@ export async function publishLesson(prisma: PrismaClient, lessonId: string, acto
       if (!current.snapshot || !current.readiness.readyForPublication)
         throw new ReaderReleaseError(422, 'Text is not ready', { code: 'LESSON_NOT_READY', texts: [{ textId, order: lesson.items[index].order, readiness: current.readiness }] });
       const old = previousTexts.find(t => t.textId === textId);
-      // Unchanged texts reuse their release identity and learner progress.
-      if (old && computeRequestHash({ ...old, textReleaseId: '' }) === computeRequestHash(current.snapshot)) { texts.push(old); continue; }
+      // Explanations belong to the publication. Editing one keeps the same audio,
+      // text release, word choices and reading position.
+      if (old && computeRequestHash({ ...old, textReleaseId: '',
+        sentences: old.sentences.map(({ explanation, ...sentence }) => sentence),
+      }) === computeRequestHash(current.snapshot)) {
+        texts.push({ ...current.snapshot, textReleaseId: old.textReleaseId });
+        continue;
+      }
       const id = crypto.randomUUID();
       const snapshot = { ...current.snapshot, textReleaseId: id };
       await tx.textRelease.create({ data: { id, textId, contentRevisionId: snapshot.contentRevisionId,
@@ -76,6 +82,17 @@ export async function publishLesson(prisma: PrismaClient, lessonId: string, acto
         readinessSnapshot: current.readiness as unknown as Prisma.InputJsonValue,
         manifestSnapshot: snapshot as unknown as Prisma.InputJsonValue, authorId: actorId } });
       texts.push(snapshot);
+    }
+    const notes = await tx.sentenceExplanation.findMany({
+      where: { contentRevisionId: { in: texts.map(text => text.contentRevisionId) }, showToLearners: true },
+      select: { contentRevisionId: true, charStart: true, charEnd: true, explanation: true },
+    });
+    const bySpan = new Map(notes.map(note => [`${note.contentRevisionId}:${note.charStart}:${note.charEnd}`, note.explanation.trim()]));
+    for (const text of texts) {
+      for (const sentence of text.sentences) {
+        const explanation = bySpan.get(`${text.contentRevisionId}:${sentence.charStart}:${sentence.charEnd}`);
+        if (explanation) sentence.explanation = explanation;
+      }
     }
     const manifest: ReaderManifest = { schemaVersion: texts.some(text => !('id' in text.narration)) ? 3 : 2, lessonId, title: lesson.title, description: lesson.description, texts };
     // Include the reuse path so existing publications can be indexed without
