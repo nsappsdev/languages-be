@@ -21,6 +21,28 @@ describe('reader font library and global lesson appearance',()=>{
     return {status:response.status,body:await response.json().catch(()=>null) as any};
   }
   const upload=(auth?:string,fileName='NotoSansArmenian.otf')=>api('/admin/reader-fonts','POST',{label:'Noto Armenian — Regular',fileName,base64:bytes.toString('base64')},auth);
+  it('lets only admins change Library review settings and serves them to learners', async () => {
+    const values = {
+      libraryRevealDelayMs: 0, libraryFadeDurationMs: 10000,
+      libraryPlaySentenceAfterMiss: false, libraryPlaySentenceOnLongPress: false,
+    };
+    const defaults = {
+      libraryRevealDelayMs: 500, libraryFadeDurationMs: 250,
+      libraryPlaySentenceAfterMiss: true, libraryPlaySentenceOnLongPress: true,
+    };
+    assert.equal((await api('/settings', 'PATCH', values, learnerToken)).status, 403);
+    for (const invalid of [{ libraryRevealDelayMs: -1 }, { libraryFadeDurationMs: 10001 },
+      { libraryRevealDelayMs: 0.5 }, { libraryPlaySentenceAfterMiss: 'false' }]) {
+      assert.equal((await api('/settings', 'PATCH', invalid)).status, 400);
+    }
+    try {
+      assert.equal((await api('/settings', 'PATCH', values)).status, 200);
+      const result = await api('/settings', 'GET', undefined, learnerToken);
+      for (const [key, value] of Object.entries(values)) assert.equal(result.body.settings[key], value);
+    } finally {
+      await api('/settings', 'PATCH', defaults);
+    }
+  });
   it('validates actual font contents and both alphabets, accepting either font extension and rejecting corrupt files',()=>{
     assert.equal(inspectFont(bytes,'font.ttf').supportsArmenian,true);
     assert.equal(inspectFont(bytes,'font.ttf').supportsEnglish,true);
