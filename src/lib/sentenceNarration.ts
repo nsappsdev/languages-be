@@ -36,6 +36,53 @@ function sentenceRequestHash(request: { text: string; voiceId: string; previousT
   return computeRequestHash({ ...request, model: ELEVEN_LABS_MODEL, format: ELEVEN_LABS_OUTPUT_FORMAT, settingsVersion: 1 });
 }
 
+// Context is sent to the provider for prosody. A change in context alone does
+// not invalidate existing speech. Reconstruct original keys so recordings made
+// before this change remain usable without rewriting jobs or published assets.
+async function recordingKeys(db: TimingDb, textId: string, spans: SentenceSpan[], language: string, voiceId: string) {
+  const exact = spans.map((_, index) => sentenceRequestHash(sentenceRequest(spans, index, voiceId)));
+  const rows = await db.sentenceAudio.findMany({ where: { textId }, orderBy: { updatedAt: 'desc' },
+    select: { requestHash: true, ownerJobId: true, status: true } });
+  const known = new Set(rows.map(row => row.requestHash));
+  // Always honor exact requests, including failed or uncertain attempts.
+  if (exact.every(key => known.has(key))) return exact;
+  const missing = new Set(spans.filter((_, i) => !known.has(exact[i])).map(span => span.text));
+  const successes = rows.filter(row => row.status === 'SUCCEEDED');
+  if (!successes.length) return exact;
+  const jobs = await db.audioJob.findMany({
+    where: { textId, id: { in: [...new Set(successes.map(row => row.ownerJobId))] }, kind: 'GENERATE_NARRATION' },
+    select: { requestPayload: true },
+  });
+  const plans = jobs.map(job => job.requestPayload as {
+    contentRevisionId: string; voiceId: string; sentenceEndOffsets?: number[];
+  }).filter(input => input?.voiceId === voiceId && input.contentRevisionId);
+  const revisions = await db.textContentRevision.findMany({
+    where: { textId, sourceLanguage: language, id: { in: plans.map(input => input.contentRevisionId) } },
+    select: { id: true, text: true },
+  });
+  const sources = new Map(revisions.map(r => [r.id, r.text]));
+  const byHash = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const input of plans) {
+    const source = sources.get(input.contentRevisionId);
+    const plan = JSON.stringify([input.contentRevisionId, input.sentenceEndOffsets]);
+    if (!source || seen.has(plan)) continue;
+    seen.add(plan);
+    let old: SentenceSpan[];
+    try { old = splitSentences(source, language, input.sentenceEndOffsets); }
+    catch { continue; } // An obsolete plan must not block the current draft.
+    old.forEach((span, i) => {
+      if (missing.has(span.text)) byHash.set(sentenceRequestHash(sentenceRequest(old, i, voiceId)), span.text);
+    });
+  }
+  const reusable = new Map<string, string>();
+  for (const row of successes) {
+    const value = byHash.get(row.requestHash);
+    if (value && !reusable.has(value)) reusable.set(value, row.requestHash);
+  }
+  return exact.map((key, i) => known.has(key) ? key : reusable.get(spans[i].text) ?? key);
+}
+
 async function savedSentence(prisma: TimingDb, textId: string, requestHash: string, text: string, repair?: {jobId: string}): Promise<RecordedSentence | null> {
   const saved = await prisma.sentenceAudio.findUnique({ where: { textId_requestHash: { textId, requestHash } }, include: { asset: true } });
   if (saved?.status !== 'SUCCEEDED' || !validReaderAsset(saved.asset)) return null;
@@ -94,7 +141,7 @@ export function mapSentenceRecordings(text: string, spans: SentenceSpan[], parts
 
 export async function sentenceAudioState(prisma: TimingDb, textId: string, text: string, language: string, voiceId: string, ends?: number[], repair?: {jobId: string; sentenceIndex?: number; contentRevisionId?: string}) {
   const spans = splitSentences(text, language, ends);
-  const hashes = spans.map((_, index) => sentenceRequestHash(sentenceRequest(spans, index, voiceId)));
+  const hashes = await recordingKeys(prisma, textId, spans, language, voiceId);
   const parts: Array<RecordedSentence | null> = [];
   // Provider recovery is deliberately sequential and is never enabled by a GET.
   for (const [index, hash] of hashes.entries()) {
@@ -132,6 +179,7 @@ export async function generateSentenceAssets(prisma: PrismaClient, job: AudioJob
   voiceId: string; sentenceEndOffsets?: number[]; sentenceIndex?: number; regenerateSentenceIndex?: number; repairOnly?: boolean;
 }) {
   const spans = splitSentences(text, language, payload.sentenceEndOffsets);
+  const keys = await recordingKeys(prisma, job.textId, spans, language, payload.voiceId);
   const target = payload.sentenceIndex ?? payload.regenerateSentenceIndex;
   const failures = new Map<string, SentenceFailure>();
   const messages: string[] = [];
@@ -145,6 +193,12 @@ export async function generateSentenceAssets(prisma: PrismaClient, job: AudioJob
     if (payload.repairOnly) continue;
     const request = sentenceRequest(spans, index, payload.voiceId);
     const hash = sentenceRequestHash(request);
+    if (keys[index] !== hash && payload.regenerateSentenceIndex !== index) {
+      const cached = await prisma.sentenceAudio.findUnique({
+        where: { textId_requestHash: { textId: job.textId, requestHash: keys[index] } }, select: { asset: true },
+      });
+      if (validReaderAsset(cached?.asset)) continue;
+    }
     let failure = failures.get(hash);
     if (!failure) {
       try {

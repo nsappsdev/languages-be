@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { lockText } from './authoringTransaction';
+import { revisedSentenceEnds } from './sentenceSegmentation';
 import { ensureTextMap } from './textMap';
 import { assertLessonTextLength } from './lessonTextLimit';
 
@@ -33,13 +34,16 @@ export async function saveContentRevisionInTransaction(tx: Prisma.TransactionCli
     return { revision: latest, isNoOp: true, workspace: await ensureTextMap(tx, params.textId) };
   }
   await assertLessonTextLength(tx, params.text);
+  const ends = latest && latest.sourceLanguage === params.sourceLanguage && Array.isArray(workspace.sentenceEndOffsets)
+    ? revisedSentenceEnds(latest.text, params.text, params.sourceLanguage, workspace.sentenceEndOffsets as number[])
+    : undefined;
   const last = await tx.textContentRevision.findFirst({ where: { textId: params.textId }, orderBy: { sequence: 'desc' } });
   const revision = await tx.textContentRevision.create({ data: {
     textId: params.textId, sequence: (last?.sequence ?? 0) + 1, text: params.text, textSha256,
     sourceLanguage: params.sourceLanguage, authorId: params.actorId,
   } });
   await tx.textWorkspace.update({ where: { textId: params.textId }, data: {
-    currentContentRevisionId: revision.id, currentNarrationId: null, currentAlignmentId: null, sentenceEndOffsets: Prisma.DbNull,
+    currentContentRevisionId: revision.id, currentNarrationId: null, currentAlignmentId: null, sentenceEndOffsets: ends ?? Prisma.DbNull,
     approvedTextReleaseId: null, draftVersion: { increment: 1 },
   } });
   return { revision, isNoOp: false, workspace: await ensureTextMap(tx, params.textId) };

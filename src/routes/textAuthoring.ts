@@ -11,7 +11,7 @@ import { createOrReplayJob, requeueJob, JobConflictError } from '../lib/audioJob
 import { TextWorkspaceError } from '../lib/textWorkspaces';
 import { lockText } from '../lib/authoringTransaction';
 import { requestVocabularyAudio, vocabularyAudioPlan } from '../lib/standaloneVocabulary';
-import { splitSentences } from '../lib/sentenceSegmentation';
+import { revisedSentenceEnds, splitSentences } from '../lib/sentenceSegmentation';
 import { sentenceAudioState, SentenceRecording } from '../lib/sentenceNarration';
 import { saveSentencePlan } from '../lib/textMap';
 import { refreshDraftTimings } from '../lib/draftTimingRepair';
@@ -79,7 +79,15 @@ router.get(
     ]);
     const lastRequest = (activeJob ?? latestJob)?.requestPayload as { contentRevisionId?: string; sentenceEndOffsets?: number[]; voiceId?: string } | undefined;
 
-    const ends = context.workspace.sentenceEndOffsets as number[] | null ?? (lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.sentenceEndOffsets : undefined);
+    let ends = context.workspace.sentenceEndOffsets as number[] | null ?? (lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.sentenceEndOffsets : undefined);
+    // Older versions cleared the reviewed breaks on edit. Preview a recovered
+    // plan without writing on GET. Admin sends these offsets with the next job.
+    if (!ends && contentRevision && !narration && lastRequest?.sentenceEndOffsets && lastRequest.contentRevisionId) {
+      const prior = await prisma.textContentRevision.findFirst({ where: {
+        id: lastRequest.contentRevisionId, textId: context.item.id, sourceLanguage: contentRevision.sourceLanguage,
+      } });
+      if (prior) ends = revisedSentenceEnds(prior.text, contentRevision.text, prior.sourceLanguage, lastRequest.sentenceEndOffsets);
+    }
     const savedSentences = (narration?.requestSettings as { sentences?: SentenceRecording[] } | null)?.sentences;
     const useSaved = narration?.contentRevisionId === contentRevision?.id ? savedSentences : undefined;
     // A failed batch can leave new recordings and errors outside the last saved narration.

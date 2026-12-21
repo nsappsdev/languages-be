@@ -1,10 +1,19 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { splitSentences } from '../sentenceSegmentation';
+import { revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
 import { assembleSentences, mapSentenceRecordings } from '../sentenceNarration';
 import { buildTextAlignment } from '../textOccurrenceAlignment';
 
 describe('sentence audio boundaries and assembly', () => {
+  it('moves custom splits and joins past inserted text while detecting new sentences', () => {
+    const original = 'First. Keep, going. Also here. Last.';
+    const after = 'Inserted. First. Keep, going. Also here. Last.';
+    const ends = ['First.', 'Keep,', 'Also here.', 'Last.'].map(part => original.indexOf(part) + part.length);
+    const updated = revisedSentenceEnds(original, after, 'en', ends);
+    assert.deepEqual(splitSentences(after, 'en', updated).map(span => span.text),
+      ['Inserted.', 'First.', 'Keep,', 'going. Also here.', 'Last.']);
+  });
+
   it('clamps end rounding up to half a millisecond but rejects larger overruns', () => {
     const text = 'SPY';
     const recorded = (frameCount: number) => ({ assetId: 'sentence-rounding',

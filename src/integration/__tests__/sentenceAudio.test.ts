@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { strict as assert } from 'node:assert';
 import { after, before, describe, it } from 'node:test';
 import { startTestServer, createTestAdminUser, prisma, config, TestServer } from './helpers/authoringTestApp';
@@ -298,6 +299,56 @@ describe('sentence generation through authoring API', () => {
     assert.equal(after.alignmentSummary.status, 'OK');
     assert.equal(calls.length, 1); assert.equal(repairRequests, 1);
     assert.equal((await api(`/admin/lessons/${lesson.id}/publish`, 'POST', {})).status, 201);
+  });
+
+  it('reuses previous recordings after two edits and publishes with only two new speech requests', async () => {
+    const source = 'A first line. A red fox. The middle, still here. A green tree. The end.';
+    const { base, lesson, workspace } = await create(source);
+    const ends = ['line.', 'fox.', 'middle,', 'here.', 'tree.', 'end.'].map(value => source.indexOf(value) + value.length);
+    const generate = async (contentRevisionId: string, extra = {}) => {
+      const result = await api(base + '/narration-jobs', 'POST', { contentRevisionId, ...extra });
+      assert.equal(result.status, 202);
+      assert.equal((await execute(result.body.job.id)).status, 'SUCCEEDED');
+      return (await api(base)).body.text.sentences as { assetId: string | null }[];
+    };
+    const initial = await generate(workspace.contentRevision.id, { sentenceEndOffsets: ends });
+    const text = source.replace('red', 'bright orange').replace('green', 'blue');
+    calls = [];
+    const edit = await api(base + '/content-revisions', 'POST', { text, sourceLanguage: 'en' });
+    const revision = edit.body.revision.id;
+    const draft = (await api(base)).body.text;
+    assert.deepEqual(draft.sentences.map((s: { assetId: string | null }) => s.assetId),
+      initial.map((s, index) => [1, 4].includes(index) ? null : s.assetId));
+    assert.equal(calls.length, 0);
+    const single = await generate(revision, { sentenceIndex: 1 });
+    assert.equal(single[4].assetId, null);
+    const final = await generate(revision);
+    assert.deepEqual(calls.map(call => call.text), ['A bright orange fox.', 'A blue tree.']);
+    for (const i of [0, 2, 3, 5]) assert.equal(final[i].assetId, initial[i].assetId);
+    const published = await api('/admin/lessons/' + lesson.id + '/publish', 'POST', {});
+    assert.equal(published.status, 201, JSON.stringify(published.body));
+    const forced = await generate(revision, { regenerateSentenceIndex: 2 });
+    assert.notEqual(forced[2].assetId, initial[2].assetId);
+    assert.equal(calls.length, 3);
+  });
+
+  it('recovers reviewed breaks for an already edited draft and never borrows a different voice', async () => {
+    const { base, workspace } = await create('Start. One, two. End.');
+    const run = async (body: object) => {
+      const result = await api(base + '/narration-jobs', 'POST', body);
+      assert.equal(result.status, 202);
+      assert.equal((await execute(result.body.job.id)).status, 'SUCCEEDED');
+    };
+    await run({ contentRevisionId: workspace.contentRevision.id, sentenceEndOffsets: [6, 11, 16, 21] });
+    const text = 'New start. One, two. End.';
+    const edit = await api(base + '/content-revisions', 'POST', { text });
+    const revision = edit.body.revision;
+    await prisma.textWorkspace.update({ where: { textId: revision.textId }, data: { sentenceEndOffsets: Prisma.DbNull } });
+    const draft = (await api(base)).body.text;
+    assert.deepEqual(draft.sentences.map((s: { assetId: string | null }) => !!s.assetId), [false, true, true, true]);
+    calls = [];
+    await run({ contentRevisionId: revision.id, sentenceEndOffsets: draft.sentenceEndOffsets, voiceProfileId: 'another-voice' });
+    assert.deepEqual(calls.map(call => call.text), ['New start.', 'One,', 'two.', 'End.']);
   });
 
   it('generates every sentence separately, publishes only sentence assets, and regenerates only the chosen sentence', async () => {
