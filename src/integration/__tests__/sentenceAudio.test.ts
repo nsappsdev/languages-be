@@ -437,24 +437,69 @@ describe('sentence generation through authoring API', () => {
     assert.equal(failed.status, 'FAILED');
     assert.equal(failed.retryable, true);
     assert.match(failed.errorMessage!, /Sentence 2/);
+    const partial = (await api(base)).body.text.sentences;
+    assert.ok(partial[0].assetId && partial[2].assetId);
+    assert.match(partial[1].generationError, /rate-limited/);
+    assert.equal(partial[1].requiresRegeneration, false);
     assert.equal((await api(`/admin/audio-jobs/${failed.id}/retry`, 'POST', {})).status, 202);
     assert.equal((await execute(failed.id)).status, 'SUCCEEDED');
-    assert.deepEqual(calls.map(call => call.text), ['First sentence.', 'Second sentence.', 'Second sentence.', 'Third sentence.']);
+    assert.deepEqual(calls.map(call => call.text), ['First sentence.', 'Second sentence.', 'Third sentence.', 'Second sentence.']);
+  });
+
+  it('preserves definite failures on reload and allows ordinary generation once corrected', async () => {
+    calls = [];
+    const { base, workspace } = await create('First part. Last part.');
+    const input = { contentRevisionId: workspace.contentRevision.id };
+    const job = await api(base + '/narration-jobs', 'POST', input);
+    // The API checks configuration before queueing. Simulate an unconfigured worker.
+    const key = config.elevenLabs.apiKey;
+    config.elevenLabs.apiKey = '';
+    try {
+      const failed = await execute(job.body.job.id);
+      assert.match(failed.errorMessage!, /2 sentences failed/);
+      for (const row of (await api(base)).body.text.sentences) {
+        assert.match(row.generationError, /ELEVENLABS_API_KEY/);
+        assert.equal(row.requiresRegeneration, false);
+      }
+      assert.equal(calls.length, 0);
+    } finally { config.elevenLabs.apiKey = key; }
+    const retry = await api(base + '/narration-jobs', 'POST', input);
+    assert.equal((await execute(retry.body.job.id)).status, 'SUCCEEDED');
+    assert.equal(calls.length, 2);
+    assert.ok((await api(base)).body.text.sentences.every((s: any) => s.assetId && !s.generationError));
+  });
+
+  it('keeps the previous preview and exposes failed regeneration alongside it', async () => {
+    const { base, workspace } = await create('Still playable.');
+    const input = { contentRevisionId: workspace.contentRevision.id };
+    await execute((await api(base + '/narration-jobs', 'POST', input)).body.job.id);
+    const saved = (await api(base)).body.text.sentences[0].assetId;
+    failText = 'Still playable.';
+    uncertain = true;
+    await execute((await api(base + '/narration-jobs', 'POST', { ...input, regenerateSentenceIndex: 0 })).body.job.id);
+    const row = (await api(base)).body.text.sentences[0];
+    assert.equal(row.assetId, saved);
+    assert.match(row.generationError, /Connection lost after dispatch/);
+    assert.equal(row.requiresRegeneration, true);
+    uncertain = false;
   });
 
   it('blocks uncertain dispatches until explicit sentence regeneration and expires crashed jobs', async () => {
     calls = [];
     const { base, workspace } = await create('One sentence. Another sentence.');
     const input = { contentRevisionId: workspace.contentRevision.id };
-    failText = 'Another sentence.';
+    failText = 'One sentence.';
     uncertain = true;
     const first = await api(base + '/narration-jobs', 'POST', input);
     assert.equal((await execute(first.body.job.id)).retryable, false);
-    assert.equal((await api(base)).body.text.sentences[1].requiresRegeneration, true);
+    const partial = (await api(base)).body.text.sentences;
+    assert.equal(partial[0].requiresRegeneration, true);
+    assert.ok(partial[1].assetId);
+    assert.match(partial[0].generationError, /Connection lost after dispatch/);
     const retry = await api(base + '/narration-jobs', 'POST', input);
-    assert.equal((await execute(retry.body.job.id)).status, 'FAILED');
+    assert.match((await execute(retry.body.job.id)).errorMessage!, /Sentence 1.*Connection lost after dispatch/);
     assert.equal(calls.length, 2);
-    const regenerate = await api(base + '/narration-jobs', 'POST', { ...input, regenerateSentenceIndex: 1 });
+    const regenerate = await api(base + '/narration-jobs', 'POST', { ...input, regenerateSentenceIndex: 0 });
     assert.equal((await execute(regenerate.body.job.id)).status, 'SUCCEEDED');
     assert.equal(calls.length, 3);
     const crash = await api(base + '/narration-jobs', 'POST', input);

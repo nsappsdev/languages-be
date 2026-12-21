@@ -128,7 +128,8 @@ export async function failExpiredVocabularyJobs(prisma: PrismaClient) {
     await tx.vocabularyAudio.updateMany({ where: { ownerJobId: { in: ids }, status: 'RUNNING' },
       data: { status: 'FAILED', errorCode: 'PROVIDER_UNKNOWN_OUTCOME', retryable: false } });
     await tx.sentenceAudio.updateMany({ where: { ownerJobId: { in: ids }, status: 'RUNNING' },
-      data: { status: 'FAILED', retryable: false } });
+      data: { status: 'FAILED', retryable: false, errorCode: 'PROVIDER_UNKNOWN_OUTCOME',
+        errorMessage: 'The audio worker stopped before confirming this recording.' } });
     await tx.audioTiming.updateMany({ where: { ownerJobId: { in: ids }, repairStatus: 'CHECKING_BUDGET' },
       data: { repairStatus: 'NOT_REQUESTED', repairError: 'Usage checking was interrupted. Repair timings to check again.' } });
     await tx.audioTiming.updateMany({ where: { ownerJobId: { in: ids }, repairStatus: 'RUNNING' },
@@ -199,12 +200,12 @@ export async function requeueJob(prisma: PrismaClient, jobId: string) {
     const job = await tx.audioJob.findUniqueOrThrow({ where: { id: jobId } });
     if (job.status !== 'FAILED' || !job.retryable) throw new JobConflictError('Job is not in a retryable failed state');
     const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: job.textId } });
-    const payload = job.requestPayload as { contentRevisionId?: string };
+    const payload = job.requestPayload as { contentRevisionId?: string; generationMode?: string };
     if (job.kind === 'GENERATE_NARRATION') {
       if (workspace.currentContentRevisionId !== payload.contentRevisionId) throw new JobConflictError('Text has changed. Generate narration for the current text.');
       const active = await tx.audioJob.findFirst({ where: { textId: job.textId, kind: job.kind, status: { in: ['QUEUED', 'RUNNING'] } } });
       if (active) throw new JobConflictError('Narration is already in progress');
-      await tx.textWorkspace.update({ where: { textId: job.textId }, data: { currentNarrationId: null, currentAlignmentId: null, approvedTextReleaseId: null, draftVersion: { increment: 1 } } });
+      await tx.textWorkspace.update({ where: { textId: job.textId }, data: { ...(payload.generationMode === 'sentences' ? {} : { currentNarrationId: null, currentAlignmentId: null }), approvedTextReleaseId: null, draftVersion: { increment: 1 } } });
     }
     if (job.kind === 'GENERATE_VOCABULARY') {
       const draft = job.requestPayload as { draftVersion: number; alignmentId: string };

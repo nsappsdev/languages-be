@@ -148,23 +148,23 @@ export async function generateNarration(
     );
   }
 
+  const detail = response.ok ? '' : await providerDetail(response, options.apiKey);
   if (response.status === 401 || response.status === 403) {
-    throw new ProviderError('PROVIDER_AUTH_FAILED', 'ElevenLabs rejected the configured API key or voice access.', false);
+    throw new ProviderError('PROVIDER_AUTH_FAILED', 'ElevenLabs rejected the configured API key or voice access.' + detail, false);
   }
   if (response.status === 429) {
-    throw new ProviderError('PROVIDER_RATE_LIMITED', 'ElevenLabs rate-limited this request.', true);
+    throw new ProviderError('PROVIDER_RATE_LIMITED', 'ElevenLabs rate-limited this request.' + detail, true);
   }
   if (response.status >= 500) {
     throw new ProviderError(
       'PROVIDER_UNKNOWN_OUTCOME',
-      `ElevenLabs returned server error ${response.status}; billing outcome is ambiguous.`,
+      `ElevenLabs returned server error ${response.status}; billing outcome is ambiguous.` + detail,
       false,
       true,
     );
   }
   if (!response.ok) {
-    const detail = await safeReadText(response);
-    throw new ProviderError('PROVIDER_REQUEST_FAILED', `ElevenLabs rejected the request (${response.status}): ${detail}`, false);
+    throw new ProviderError('PROVIDER_REQUEST_FAILED', `ElevenLabs rejected the request (${response.status}).${detail}`, false);
   }
 
   const payload = (await response.json()) as {
@@ -183,10 +183,15 @@ export async function generateNarration(
   };
 }
 
-async function safeReadText(response: Response): Promise<string> {
+// Persist only the provider's diagnostic, never the raw response or credentials.
+async function providerDetail(response: Response, apiKey: string): Promise<string> {
   try {
-    return await response.text();
+    const body = await response.json();
+    const detail = body?.detail ?? body?.error ?? body?.message;
+    const message = typeof detail === 'string' ? detail : detail?.message ?? detail?.status;
+    if (typeof message !== 'string' || !message.trim()) return '';
+    return ' ' + message.split(apiKey).join('[redacted]').trim().slice(0, 500);
   } catch {
-    return '<unreadable body>';
+    return '';
   }
 }

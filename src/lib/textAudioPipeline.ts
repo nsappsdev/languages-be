@@ -8,7 +8,7 @@ import { config } from '../config';
 import { lockText } from './authoringTransaction';
 import { inspectReaderDraft } from './readerRelease';
 import { extractMissingClips } from './lessonPublication';
-import { generateSentenceAssets } from './sentenceNarration';
+import { generateSentenceAssets, SentenceFailure } from './sentenceNarration';
 import { persistTextMap } from './textMap';
 import { refreshDraftTimings } from './draftTimingRepair';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
@@ -74,8 +74,12 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
         await completeJob(tx, job.id, { resultId: alignment.id });
       }, { timeout: 60000 });
     } catch (error) {
-      await failJob(prisma, job.id, { code: error instanceof ProviderError ? error.code : 'SENTENCE_AUDIO_FAILED',
-        message: error instanceof Error ? error.message : 'Unable to generate sentence audio', retryable: error instanceof ProviderError && error.retryable });
+      const failure = error instanceof SentenceFailure || error instanceof ProviderError ? error : null;
+      await failJob(prisma, job.id, {
+        code: failure?.code ?? 'SENTENCE_AUDIO_FAILED',
+        message: error instanceof Error ? error.message : 'Unable to generate sentence audio',
+        retryable: failure?.retryable ?? false,
+      });
     }
     return;
   }

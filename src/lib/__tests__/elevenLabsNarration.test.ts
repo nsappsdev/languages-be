@@ -104,6 +104,17 @@ describe('elevenLabsNarration adapter', () => {
     );
   });
 
+  it('keeps the provider diagnostic and redacts the key and unrelated response fields', async () => {
+    const fetchImpl: ElevenLabsFetch = async () => jsonResponse(403,
+      { detail: { message: 'Voice permission missing for test-secret' }, extra: 'private' });
+    await assert.rejects(generateNarration({ text: 'Hi', voiceId: 'voice-1' }, { apiKey: 'test-secret', fetchImpl }),
+      (error: Error) => {
+        assert.match(error.message, /Voice permission missing/);
+        assert.doesNotMatch(error.message, /test-secret|private/);
+        return true;
+      });
+  });
+
   it('classifies a 429 provider response as retryable', async () => {
     const fetchImpl: ElevenLabsFetch = async () => jsonResponse(429, { detail: 'rate limited' });
     await assert.rejects(

@@ -372,6 +372,8 @@ model SentenceAudio {
   asset        AudioAsset?   @relation(fields: [assetId], references: [id])
   rawAlignment Json          @default("null")
   normalizedAlignment Json   @default("null")
+  errorCode    String?
+  errorMessage String?
   retryable    Boolean       @default(false)
   updatedAt    DateTime      @updatedAt
 

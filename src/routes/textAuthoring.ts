@@ -77,12 +77,22 @@ router.get(
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_VOCABULARY', status: { in: ['QUEUED', 'RUNNING'] } }, select: { id: true } }),
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_NARRATION' }, orderBy: { createdAt: 'desc' } }),
     ]);
-    const lastRequest = (activeJob ?? latestJob)?.requestPayload as { contentRevisionId?: string; sentenceEndOffsets?: number[] } | undefined;
+    const lastRequest = (activeJob ?? latestJob)?.requestPayload as { contentRevisionId?: string; sentenceEndOffsets?: number[]; voiceId?: string } | undefined;
 
     const ends = context.workspace.sentenceEndOffsets as number[] | null ?? (lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.sentenceEndOffsets : undefined);
     const savedSentences = (narration?.requestSettings as { sentences?: SentenceRecording[] } | null)?.sentences;
-    const useSaved = narration?.contentRevisionId === contentRevision?.id && savedSentences;
-    const sentenceState = contentRevision && !useSaved ? await sentenceAudioState(prisma, context.item.id, contentRevision.text, contentRevision.sourceLanguage, narration?.voiceId ?? config.elevenLabs.defaultVoiceId, ends) : null;
+    const useSaved = narration?.contentRevisionId === contentRevision?.id ? savedSentences : undefined;
+    // A failed batch can leave new recordings and errors outside the last saved narration.
+    const requestVoice = lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.voiceId : undefined;
+    const sentenceState = contentRevision && (!useSaved || latestJob?.status === 'FAILED')
+      ? await sentenceAudioState(prisma, context.item.id, contentRevision.text, contentRevision.sourceLanguage,
+        requestVoice ?? narration?.voiceId ?? config.elevenLabs.defaultVoiceId, ends) : null;
+    const sentences = sentenceState?.sentences.map((sentence, index) => {
+      const previous = useSaved?.[index];
+      if (!sentence.assetId && previous?.assetId && previous.charStart === sentence.charStart && previous.charEnd === sentence.charEnd)
+        return { ...previous, generationError: sentence.generationError, requiresRegeneration: sentence.requiresRegeneration };
+      return sentence;
+    }) ?? useSaved ?? [];
     const activeSentences = (alignment?.contentRevisionId === contentRevision?.id ? alignment?.sentences : []) as Array<{ id: string; charStart: number; charEnd: number }>;
     const explanations = contentRevision ? await prisma.sentenceExplanation.findMany({ where: { contentRevisionId: contentRevision.id } }) : [];
     return res.json({
@@ -93,7 +103,7 @@ router.get(
         activeNarrationJobId: activeJob?.id ?? null,
         latestNarrationJobId: latestJob?.id ?? null,
         sentenceEndOffsets: ends,
-        sentences: useSaved || sentenceState?.sentences || [],
+        sentences,
         sentenceExplanations: activeSentences.flatMap(sentence => {
           const saved = explanations.find(item => item.charStart === sentence.charStart && item.charEnd === sentence.charEnd);
           return saved ? [{ sentenceId: sentence.id, charStart: sentence.charStart, charEnd: sentence.charEnd,
