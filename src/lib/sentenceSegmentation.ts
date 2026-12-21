@@ -1,3 +1,5 @@
+import { diffWordsWithSpace } from 'diff';
+
 export interface SentenceSpan {
   text: string;
   charStart: number;
@@ -36,4 +38,34 @@ export function splitSentences(text: string, language = 'en', endOffsets?: numbe
     if (!/[\p{L}\p{N}]/u.test(value)) throw new Error('Each sentence must contain a word.');
     return { text: value, charStart, charEnd: charStart + value.length };
   });
+}
+
+/** Keep reviewed splits and joins where their surrounding source survived the edit.
+ * New and replaced passages still get the ordinary sentence detector. */
+export function revisedSentenceEnds(before: string, after: string, language: string, ends: number[]) {
+  const reviewed = splitSentences(before, language, ends);
+  const original = splitSentences(before, language);
+  const oldEnds = new Set(original.map(span => span.charEnd));
+  const savedEnds = new Set(reviewed.map(span => span.charEnd));
+  const splits = [...savedEnds].filter(end => !oldEnds.has(end));
+  const joins = [...oldEnds].filter(end => !savedEnds.has(end));
+  if (!splits.length && !joins.length) return;
+  const changes = diffWordsWithSpace(before, after, { maxEditLength: 1000 });
+  if (!changes) return;
+  const result = new Set(splitSentences(after, language).map(span => span.charEnd));
+  let left = 0, right = 0;
+  for (const change of changes) {
+    const size = change.value.length;
+    if (!change.added && !change.removed) {
+      const retained = (end: number) => left < end && end <= left + size;
+      for (const end of splits.filter(retained)) result.add(right + end - left);
+      for (const end of joins.filter(retained)) result.delete(right + end - left);
+    }
+    if (!change.added) left += size;
+    if (!change.removed) right += size;
+  }
+  const offsets = [...result].filter(end => end < after.trimEnd().length).sort((a, b) => a - b);
+  offsets.push(after.length);
+  try { splitSentences(after, language, offsets); return offsets; }
+  catch { return undefined; } // Never keep a break through a word or an empty sentence.
 }
