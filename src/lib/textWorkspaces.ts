@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { lockText } from './authoringTransaction';
-import { revisedSentenceEnds } from './sentenceSegmentation';
+import { ReaderReleaseError } from './readerRelease';
+import { revisedSentenceEnds, splitSentences } from './sentenceSegmentation';
 import { ensureTextMap } from './textMap';
 import { assertLessonTextLength } from './lessonTextLimit';
 
@@ -22,11 +23,15 @@ export interface SaveContentRevisionParams {
   actorId: string;
   text: string;
   sourceLanguage: string;
+  expectedDraftVersion?: number;
+  sentenceEndOffsets?: number[];
 }
 
 // Also used inside lesson creation, so identities and initial text are atomic.
 export async function saveContentRevisionInTransaction(tx: Prisma.TransactionClient, params: SaveContentRevisionParams) {
   const workspace = await tx.textWorkspace.upsert({ where: { textId: params.textId }, update: {}, create: { textId: params.textId } });
+  if (params.expectedDraftVersion !== undefined && workspace.draftVersion !== params.expectedDraftVersion)
+    throw new ReaderReleaseError(409, 'This draft changed. Reload before editing the sentence.');
   const textSha256 = crypto.createHash('sha256').update(params.text, 'utf8').digest('hex');
   const latest = workspace.currentContentRevisionId
     ? await tx.textContentRevision.findUnique({ where: { id: workspace.currentContentRevisionId } }) : null;
@@ -34,16 +39,21 @@ export async function saveContentRevisionInTransaction(tx: Prisma.TransactionCli
     return { revision: latest, isNoOp: true, workspace: await ensureTextMap(tx, params.textId) };
   }
   await assertLessonTextLength(tx, params.text);
-  const ends = latest && latest.sourceLanguage === params.sourceLanguage && Array.isArray(workspace.sentenceEndOffsets)
+  if (params.sentenceEndOffsets) {
+    try { splitSentences(params.text, params.sourceLanguage, params.sentenceEndOffsets); }
+    catch (error) { throw new ReaderReleaseError(422, (error as Error).message); }
+  }
+  const ends = params.sentenceEndOffsets ?? (latest && latest.sourceLanguage === params.sourceLanguage && Array.isArray(workspace.sentenceEndOffsets)
     ? revisedSentenceEnds(latest.text, params.text, params.sourceLanguage, workspace.sentenceEndOffsets as number[])
-    : undefined;
+    : undefined);
   const last = await tx.textContentRevision.findFirst({ where: { textId: params.textId }, orderBy: { sequence: 'desc' } });
   const revision = await tx.textContentRevision.create({ data: {
     textId: params.textId, sequence: (last?.sequence ?? 0) + 1, text: params.text, textSha256,
     sourceLanguage: params.sourceLanguage, authorId: params.actorId,
   } });
+  // Keep the previous alignment available until ensureTextMap remaps unchanged ranges in this transaction.
   await tx.textWorkspace.update({ where: { textId: params.textId }, data: {
-    currentContentRevisionId: revision.id, currentNarrationId: null, currentAlignmentId: null, sentenceEndOffsets: ends ?? Prisma.DbNull,
+    currentContentRevisionId: revision.id, currentNarrationId: null, sentenceEndOffsets: ends ?? Prisma.DbNull,
     approvedTextReleaseId: null, draftVersion: { increment: 1 },
   } });
   return { revision, isNoOp: false, workspace: await ensureTextMap(tx, params.textId) };

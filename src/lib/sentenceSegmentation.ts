@@ -21,7 +21,7 @@ export function splitSentences(text: string, language = 'en', endOffsets?: numbe
       .map(part => part.index + part.segment.length);
     if (ends.length) ends[ends.length - 1] = text.length;
   }
-  if (!ends.length || ends.length > 500 || ends[ends.length - 1] !== text.length) {
+  if (!ends.length || ends.length > text.length || ends[ends.length - 1] !== text.length) {
     throw new Error('Sentence boundaries must cover the complete saved text.');
   }
   let cursor = 0;

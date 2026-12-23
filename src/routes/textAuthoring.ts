@@ -11,11 +11,12 @@ import { createOrReplayJob, requeueJob, JobConflictError } from '../lib/audioJob
 import { TextWorkspaceError } from '../lib/textWorkspaces';
 import { lockText } from '../lib/authoringTransaction';
 import { requestVocabularyAudio, vocabularyAudioPlan } from '../lib/standaloneVocabulary';
+import { requestWordPreview, saveWordAudio, wordAudioInfo } from '../lib/wordAudioEditor';
 import { revisedSentenceEnds, splitSentences } from '../lib/sentenceSegmentation';
 import { sentenceAudioState, SentenceRecording } from '../lib/sentenceNarration';
 import { saveSentencePlan } from '../lib/textMap';
 import { refreshDraftTimings } from '../lib/draftTimingRepair';
-import { lessonTextSchema, LessonTextLimitError } from '../lib/lessonTextLimit';
+import { lessonTextSchema, LessonTextLimitError, MAX_LESSON_TEXT_LIMIT } from '../lib/lessonTextLimit';
 
 const router = Router();
 const run = (handler: (req: AuthenticatedRequest, res: Response) => Promise<unknown>) =>
@@ -74,7 +75,7 @@ router.get(
         ? prisma.textAlignment.findUnique({ where: { id: context.workspace.currentAlignmentId } })
         : null,
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_NARRATION', status: { in: ['QUEUED', 'RUNNING'] } } }),
-      prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_VOCABULARY', status: { in: ['QUEUED', 'RUNNING'] } }, select: { id: true } }),
+      prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_VOCABULARY', status: { in: ['QUEUED', 'RUNNING'] } }, select: { id: true, requestPayload: true } }),
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_NARRATION' }, orderBy: { createdAt: 'desc' } }),
     ]);
     const lastRequest = (activeJob ?? latestJob)?.requestPayload as { contentRevisionId?: string; sentenceEndOffsets?: number[]; voiceId?: string } | undefined;
@@ -91,7 +92,7 @@ router.get(
     const savedSentences = (narration?.requestSettings as { sentences?: SentenceRecording[] } | null)?.sentences;
     const useSaved = narration?.contentRevisionId === contentRevision?.id ? savedSentences : undefined;
     // A failed batch can leave new recordings and errors outside the last saved narration.
-    const requestVoice = lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.voiceId : undefined;
+    const requestVoice = lastRequest?.voiceId;
     const sentenceState = contentRevision && (!useSaved || latestJob?.status === 'FAILED')
       ? await sentenceAudioState(prisma, context.item.id, contentRevision.text, contentRevision.sourceLanguage,
         requestVoice ?? narration?.voiceId ?? config.elevenLabs.defaultVoiceId, ends) : null;
@@ -118,7 +119,7 @@ router.get(
             explanation: saved.explanation, showToLearners: saved.showToLearners }] : [];
         }),
         timingRepairAvailable: Boolean(narration && alignment?.status === 'NEEDS_REVIEW'),
-        activeVocabularyJobId: vocabularyJob?.id ?? null,
+        activeVocabularyJobId: (vocabularyJob?.requestPayload as {source?: string})?.source === 'word-preview' ? null : vocabularyJob?.id ?? null,
         contentRevision,
         narration: narration
           ? {
@@ -141,6 +142,8 @@ router.get(
 const contentRevisionSchema = z.object({
   text: lessonTextSchema,
   sourceLanguage: z.string().min(2).max(10).default('en'),
+  expectedDraftVersion: z.number().int().nonnegative().optional(),
+  sentenceEndOffsets: z.array(z.number().int().positive()).min(1).max(MAX_LESSON_TEXT_LIMIT).optional(),
 });
 
 router.post(
@@ -159,8 +162,7 @@ router.post(
     const result = await saveContentRevision(prisma, {
       textId: context.item.id,
       actorId: req.user!.id,
-      text: parsed.data.text,
-      sourceLanguage: parsed.data.sourceLanguage,
+      ...parsed.data,
     });
 
     return res.status(result.isNoOp ? 200 : 201).json({
@@ -175,7 +177,7 @@ router.put('/admin/lessons/:lessonId/texts/:textId/sentences', authenticate, run
   if (!requireAdmin(req, res)) return;
   const context = await loadTextContext(req.params.lessonId, req.params.textId);
   if (!context) return res.status(404).json({ message: 'Text not found' });
-  const parsed = z.object({ contentRevisionId: z.string(), expectedDraftVersion: z.number().int(), sentenceEndOffsets: z.array(z.number().int().positive()).min(1).max(500) }).strict().safeParse(req.body);
+  const parsed = z.object({ contentRevisionId: z.string(), expectedDraftVersion: z.number().int(), sentenceEndOffsets: z.array(z.number().int().positive()).min(1).max(MAX_LESSON_TEXT_LIMIT) }).strict().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ message: 'Provide the current text version and sentence boundaries.' });
   await prisma.$transaction(async tx => {
     await lockText(tx, context.item.id);
@@ -225,7 +227,7 @@ router.put('/admin/lessons/:lessonId/texts/:textId/sentences/:sentenceId/explana
 const narrationJobSchema = z.object({
   contentRevisionId: z.string().min(1),
   voiceProfileId: z.string().min(1).optional(),
-  sentenceEndOffsets: z.array(z.number().int().positive()).min(1).max(500).optional(),
+  sentenceEndOffsets: z.array(z.number().int().positive()).min(1).max(MAX_LESSON_TEXT_LIMIT).optional(),
   sentenceIndex: z.number().int().nonnegative().optional(),
   regenerateSentenceIndex: z.number().int().nonnegative().optional(),
   expectedDraftVersion: z.number().int().positive().optional(),
@@ -263,7 +265,6 @@ router.post(
     if (parsed.data.sentenceIndex !== undefined && parsed.data.regenerateSentenceIndex !== undefined)
       return res.status(400).json({ message: 'Choose either generate or regenerate for one sentence.' });
 
-    const voiceId = parsed.data.voiceProfileId ?? config.elevenLabs.defaultVoiceId;
 
     try {
       const { job, replay } = await prisma.$transaction(async tx => {
@@ -284,6 +285,13 @@ router.post(
         if (!existing && parsed.data.expectedDraftVersion !== undefined && workspace.draftVersion !== parsed.data.expectedDraftVersion)
           throw new ReaderReleaseError(409, 'The text changed. Reload before preparing sentence audio.');
         if (!existing) await saveSentencePlan(tx, revision, endOffsets ?? sentences.map((span, index) => index === sentences.length - 1 ? revision.text.length : span.charEnd));
+        // Preserve the text's voice across edits, including partially recorded drafts.
+        const previous = existing ?? await tx.audioJob.findFirst({
+          where: { textId: context.item.id, kind: 'GENERATE_NARRATION' },
+          orderBy: { createdAt: 'desc' }, select: { requestPayload: true },
+        });
+        const voiceId = parsed.data.voiceProfileId ?? (previous?.requestPayload as { voiceId?: string })?.voiceId
+          ?? config.elevenLabs.defaultVoiceId;
         const result = await createOrReplayJob(tx, {
           textId: context.item.id, kind: 'GENERATE_NARRATION', actorId: req.user!.id, idempotencyKey,
           requestPayload: { ...parsed.data, voiceId, generationMode: 'sentences', sentenceEndOffsets: endOffsets ?? sentences.map((span, index) => index === sentences.length - 1 ? revision.text.length : span.charEnd) },
@@ -325,6 +333,39 @@ router.post('/admin/lessons/:lessonId/texts/:textId/timing-repair-jobs', authent
       requestPayload: { ...parsed.data, voiceId: narration.voiceId, generationMode: 'sentences', repairOnly: true } });
   });
   return res.status(202).json({ job: { id: result.job.id, status: result.job.status }, replay: result.replay });
+}));
+
+const clipPath = '/admin/lessons/:lessonId/texts/:textId/vocabulary/:entryId/clip';
+const version = z.number().int().positive();
+const saveClipSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('trim'), expectedDraftVersion: version, startSample: z.number().int().nonnegative(), endSample: z.number().int().positive() }).strict(),
+  z.object({ mode: z.literal('speech'), expectedDraftVersion: version, jobId: z.string().min(1) }).strict(),
+]);
+router.get(clipPath, authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { lessonId, textId, entryId } = req.params;
+  if (!await loadTextContext(lessonId, textId)) return res.status(404).json({ message: 'Text not found' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.json(await wordAudioInfo(prisma, textId, entryId));
+}));
+router.post(clipPath + '/previews', authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { lessonId, textId, entryId } = req.params;
+  if (!await loadTextContext(lessonId, textId)) return res.status(404).json({ message: 'Text not found' });
+  const parsed = z.object({ expectedDraftVersion: version, pronunciation: z.string().trim().min(1).max(300) }).strict().safeParse(req.body);
+  const key = req.header('Idempotency-Key');
+  if (!parsed.success || !key || key.length > 200) return res.status(400).json({ message: 'Provide a pronunciation of 1–300 characters, draft version and request key.' });
+  const { job, replay } = await requestWordPreview(prisma, textId, entryId, req.user!.id, key,
+    parsed.data.expectedDraftVersion, parsed.data.pronunciation);
+  return res.status(202).json({ job: { id: job.id, status: job.status }, replay });
+}));
+router.put(clipPath, authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { lessonId, textId, entryId } = req.params;
+  if (!await loadTextContext(lessonId, textId)) return res.status(404).json({ message: 'Text not found' });
+  const parsed = saveClipSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ message: 'Provide a valid cut or generated preview.' });
+  return res.json(await saveWordAudio(prisma, textId, entryId, parsed.data));
 }));
 
 router.get('/admin/lessons/:lessonId/texts/:textId/vocabulary/audio-plan', authenticate, run(async (req, res) => {

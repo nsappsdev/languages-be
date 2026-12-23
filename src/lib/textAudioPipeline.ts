@@ -1,5 +1,5 @@
 import { AudioJob, Prisma, PrismaClient } from '@prisma/client';
-import { generateNarration, ProviderError } from './elevenLabsNarration';
+import { ELEVEN_LABS_MODEL, generateNarration, ProviderError } from './elevenLabsNarration';
 import { buildTextAlignment, type ElevenLabsCharacterAlignment } from './textOccurrenceAlignment';
 import { encodeWav } from './pcmWav';
 import { writeAudioAsset } from './audioAssetStorage';
@@ -62,12 +62,11 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
         if (active.status !== 'RUNNING') throw new Error('Audio job is no longer active.');
         const narration = await tx.textNarration.create({ data: {
           textId: job.textId, contentRevisionId: contentRevision.id, assetId: null, jobId: job.id,
-          provider: 'elevenlabs', model: 'eleven_multilingual_v2', voiceId: payload.voiceId,
+          provider: 'elevenlabs', model: ELEVEN_LABS_MODEL, voiceId: payload.voiceId,
           requestSettings: { generationMode: 'sentence-assets', sentences: state.sentences, sampleRate: state.sampleRate, frameCount: state.frameCount } as unknown as Prisma.InputJsonValue,
           inputTextSha256: contentRevision.textSha256, rawAlignment: Prisma.JsonNull,
         } });
-        const alignment = await persistTextMap(tx, contentRevision, state.mapping, narration.id,
-          state.sentences.map(s => ({ startSample: s.startSample, endSample: s.endSample })));
+        const alignment = await persistTextMap(tx, contentRevision, state.mapping, narration.id, state.sentences);
         await tx.textWorkspace.updateMany({ where: { textId: job.textId, currentContentRevisionId: contentRevision.id }, data: {
           currentNarrationId: narration.id, currentAlignmentId: alignment.id, approvedTextReleaseId: null, draftVersion: { increment: 1 },
         } });
@@ -134,7 +133,7 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
         assetId: asset.id,
         jobId: job.id,
         provider: 'elevenlabs',
-        model: 'eleven_multilingual_v2',
+        model: ELEVEN_LABS_MODEL,
         voiceId: payload.voiceId,
         requestSettings: { outputFormat: 'wav_24000' },
         inputTextSha256: contentRevision.textSha256,

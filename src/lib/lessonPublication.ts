@@ -42,7 +42,7 @@ export async function extractMissingClips(tx: Prisma.TransactionClient, draft: D
       bitDepth: clip.bitsPerSample, frameCount: clip.frameCount, state: 'READY' } });
     const data = { textId: narration.textId, narrationId: narration.id, alignmentId: draft.alignment.id,
       occurrenceId, entryId: entry.id, assetId: asset.id, startSample: cut.startSample, endSample: cut.endSample };
-    await tx.wordClip.upsert({ where: { occurrenceId_extractionVersion: { occurrenceId, extractionVersion: 1 } }, create: data, update: data });
+    await tx.wordClip.upsert({ where: { occurrenceId_extractionVersion: { occurrenceId, extractionVersion: 1 } }, create: data, update: { ...data, edit: Prisma.DbNull } });
     await tx.wordOccurrence.update({ where: { id: occurrenceId }, data: { cutStartSample: cut.startSample, cutEndSample: cut.endSample } });
     if (draft.sentenceOnly) await tx.textVocabularyEntry.update({ where: { id: entry.id }, data: { recordingId: null } });
   }

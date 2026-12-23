@@ -532,6 +532,8 @@ model WordClip {
   startSample      Int
   endSample        Int
   extractionVersion Int          @default(1)
+  // The timeline cut stays fixed. An editor may replace just the practice audio.
+  edit              Json?
   createdAt        DateTime      @default(now())
 
   @@unique([occurrenceId, extractionVersion])
