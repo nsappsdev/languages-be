@@ -1,0 +1,1 @@
+ALTER TABLE "WordClip" ADD COLUMN "edit" JSONB;

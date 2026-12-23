@@ -8,7 +8,7 @@ There is no visible approval stage. `TextRelease` and `LessonPublication` remain
 
 Apply migration `20261110100000_sentence_audio` and regenerate Prisma Client before starting the updated API/worker. New narration jobs generate each reviewed sentence separately, persist each result, and assemble the canonical narration from exact PCM samples. Real character timings are rebased onto that timeline; missing/invalid alignment still requires review.
 
-`SentenceAudio` reuses matching requests within a text, including voice, neighboring text and synthesis settings in the identity. A single sentence can be explicitly regenerated. Completed recordings survive a later failure; uncertain provider outcomes require review before explicit regeneration. Existing queued full-narration jobs remain supported.
+`SentenceAudio` reuses matching requests within a text, by sentence wording, language, voice, synthesis settings and occurrence among identical lines. Moving a sentence or changing its neighbors does not change its recording. Older context-based recordings are still recognized. The lesson limit is configurable up to 20,000 characters. The 5,000-character speech request limit applies to each sentence separately. A single sentence can be explicitly regenerated. Completed recordings survive a later failure; uncertain provider outcomes require review before explicit regeneration. Existing queued full-narration jobs remain supported.
 
 Same-content-revision regeneration carries forward matching vocabulary selections, translations and recording associations. Sentence boundaries cannot split selected phrases. Published texts keep schema version 2 and add optional `narrationSource: "SENTENCES"` plus full recorded sentence bounds for compatible mobile replay. Existing published releases and assets are retained.
 
@@ -117,6 +117,18 @@ passed all 25 reader/sentence integration tests, including stable identities
 for already-correct older alignments. The live production lesson was read only;
 deployment is still pending.
 
+### Editing an individual word or phrase
+
+In the vocabulary list, choose **Regenerate** beside the occurrence. Adjust either end of the cut in 0.1 s steps or use the sliders. **Preview cut** plays locally. **Reset to original** restores the automatic boundaries in the editor. The shortest allowed cut is 40 ms or the original duration if shorter.
+
+**ElevenLabs** generates only the pronunciation text using the narration voice. Each new preview can use credits, even if discarded. An import without the original voice ID supports trimming only. The lesson spelling, translation and sentence audio stay unchanged.
+
+**Use this clip** updates the selected draft occurrence. Publishing makes the edit available to learners. The reader uses the edited clip for word practice and keeps the original narration timeline.
+
+- `GET .../vocabulary/:entryId/clip` returns the source asset, sample rate, allowed range and current edit. Coordinates are samples relative to that asset.
+- `POST .../vocabulary/:entryId/clip/previews` accepts `expectedDraftVersion`, `pronunciation` and an `Idempotency-Key` header. Poll the audio job for its preview asset.
+- `PUT .../vocabulary/:entryId/clip` accepts `expectedDraftVersion` with either `mode: trim` and sample bounds or `mode: speech` and the successful preview job ID. Stale edits are rejected.
+
 ## Configuration
 
 Server-side variables:
@@ -137,7 +149,8 @@ All paths below are under `/api`. Authoring endpoints require an admin bearer to
 - `PATCH /lessons/:id`: `{ title?, description?, items?: [{ id }, ...] }`. An optional list reorders retained active items and archives omitted ones. It does not edit text. Unknown, foreign or duplicate IDs are rejected. At least one item must remain.
 - `POST /lessons/:lessonId/items`: `{ text }`. Appends a persisted item and revision in one transaction.
 - `GET /admin/lessons/:lessonId/texts/:textId`: saved revision, current narration/alignment, sentence recordings, reviewed/default sentence boundaries and active/latest narration jobs.
-- `POST .../texts/:textId/content-revisions`: `{ text, sourceLanguage?: "en" }`. Byte-identical saves are no-ops. Changes invalidate current narration/alignment and selections/clips through lineage; historical rows are retained.
+- `POST .../texts/:textId/content-revisions` accepts `{ text, sourceLanguage?, expectedDraftVersion?, sentenceEndOffsets? }`. Inline edits send the updated source and reviewed breaks together. A stale draft returns 409. Byte-identical saves are no-ops. The new alignment carries forward vocabulary whose source ranges survive unchanged and explanations for intact sentences. Saving never requests speech.
+- Word and phrase clips follow their exact sentence recording. While a text edit awaits audio, intact sentences retain their clips for preview. When recordings are applied, the backend verifies the sentence asset ID and the cut within that recording, then shifts the cut to the new timeline. Only changed takes, changed ranges, missing files or invalid cuts need extraction. Publication still requires a complete, verified timeline.
 - `POST .../texts/:textId/narration-jobs`: `{ contentRevisionId, voiceProfileId?, sentenceEndOffsets?, regenerateSentenceIndex?, expectedDraftVersion? }` with `Idempotency-Key`. Explicitly queues sentence generation and assembled narration, invalidating the current draft audio until completion. Reviewed offsets refer to the full saved source; the regeneration index is zero-based. Same key/payload returns the same job. One active narration job per text. Same-revision vocabulary associations are restored against the new successful alignment.
 - `GET /admin/audio-jobs/:jobId`: durable narration progress/error.
 - `GET .../texts/:textId/occurrences`: current aligned sentences and occurrences, translations and verified current clips.

@@ -1,29 +1,59 @@
+import { diffWordsWithSpace } from 'diff';
 import { Prisma, TextContentRevision } from '@prisma/client';
 import { SentenceSpan, splitSentences } from './sentenceSegmentation';
 import { TextAlignmentResult } from './textOccurrenceAlignment';
 import { ReaderReleaseError } from './readerRelease';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
+import type { SentenceRecording } from './sentenceNarration';
+import { sentenceClipBounds } from './wordClipExtraction';
 
 /** Text identities exist before speech. Missing timings never hide selectable words. */
 export function mapSourceText(text: string, spans: SentenceSpan[]): TextAlignmentResult {
-  const occurrences = [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].map((match, ordinal) => ({
-    ordinal, charStart: match.index!, charEnd: match.index! + match[0].length,
-    sentenceIndex: spans.findIndex(span => match.index! >= span.charStart && match.index! + match[0].length <= span.charEnd),
-    surfaceText: match[0], normalizedText: match[0].replace(/['’]/g, '').toLowerCase(),
-    speechStartSample: null, speechEndSample: null, mappingStatus: 'UNMAPPED' as const,
-  }));
-  return { status: 'NEEDS_REVIEW', diagnostics: [], occurrences,
-    sentences: spans.map((span, index) => ({ ...span, index, occurrenceIds: occurrences.filter(word => word.sentenceIndex === index).map(word => word.ordinal) })) };
+  const sentences = spans.map((span, index) => ({ ...span, index, occurrenceIds: [] as number[] }));
+  let cursor = 0;
+  const occurrences = [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].map((match, ordinal) => {
+    const charStart = match.index!, charEnd = charStart + match[0].length;
+    while (cursor < spans.length && spans[cursor].charEnd <= charStart) cursor++;
+    const span = spans[cursor];
+    const sentenceIndex = span && charStart >= span.charStart && charEnd <= span.charEnd ? cursor : -1;
+    if (sentenceIndex >= 0) sentences[sentenceIndex].occurrenceIds.push(ordinal);
+    return { ordinal, charStart, charEnd, sentenceIndex,
+      surfaceText: match[0], normalizedText: match[0].replace(/['’]/g, '').toLowerCase(),
+      speechStartSample: null, speechEndSample: null, mappingStatus: 'UNMAPPED' as const };
+  });
+  return { status: 'NEEDS_REVIEW', diagnostics: [], occurrences, sentences };
+}
+
+// Copy a selection only when its entire original range survives as one
+// unchanged run. Matching by spelling alone could move it to a different use.
+function retainedRanges(before: string, after: string) {
+  const runs: { start: number; end: number; shift: number }[] = [];
+  let left = 0, right = 0;
+  for (const change of diffWordsWithSpace(before, after, { maxEditLength: 1000 }) ?? []) {
+    const size = change.value.length;
+    if (!change.added && !change.removed)
+      runs.push({ start: left, end: left + size, shift: right - left });
+    if (!change.added) left += size;
+    if (!change.removed) right += size;
+  }
+  return (start: number, end: number) => runs.find(run => run.start <= start && end <= run.end)?.shift;
 }
 
 export async function persistTextMap(tx: Prisma.TransactionClient, revision: TextContentRevision,
   mapping: TextAlignmentResult, narrationId: string | null = null,
-  sentenceAudio: Array<{ startSample: number; endSample: number }> = []) {
+  sentenceAudio: SentenceRecording[] = []) {
   const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: revision.textId } });
   const previous = workspace.currentAlignmentId ? await tx.textAlignment.findUnique({
-    where: { id: workspace.currentAlignmentId }, include: { occurrences: true, entries: { where: { archivedAt: null }, include: { translations: true } } },
+    where: { id: workspace.currentAlignmentId }, include: {
+      contentRevision: { select: { text: true, sourceLanguage: true, sentenceExplanations: true } },
+      occurrences: true, entries: { where: { archivedAt: null }, include: {
+        translations: true, wordClips: { where: { extractionVersion: 1 } },
+      } } },
   }) : null;
-  const sentences = mapping.sentences.map((sentence, index) => ({ ...sentence, id: `sentence-${index}`, ...sentenceAudio[index] }));
+  const sentences = mapping.sentences.map((sentence, index) => {
+    const audio = sentenceAudio[index];
+    return { ...sentence, id: `sentence-${index}`, ...(audio && { startSample: audio.startSample, endSample: audio.endSample }) };
+  });
   const alignment = await tx.textAlignment.create({ data: {
     textId: revision.textId, contentRevisionId: revision.id, narrationId, algorithmVersion: narrationId ? TIMING_ALGORITHM_VERSION : 2,
     status: mapping.status, sentences: sentences as unknown as Prisma.InputJsonValue,
@@ -34,21 +64,81 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     charStart: word.charStart, charEnd: word.charEnd, surfaceText: word.surfaceText, normalizedText: word.normalizedText,
     speechStartSample: word.speechStartSample, speechEndSample: word.speechEndSample, mappingStatus: word.mappingStatus,
   })) });
-  if (previous?.contentRevisionId === revision.id) {
+  if (previous && previous.contentRevision.sourceLanguage === revision.sourceLanguage) {
+    const sameRevision = previous.contentRevisionId === revision.id;
+    const shiftFor = sameRevision ? () => 0 : retainedRanges(previous.contentRevision.text, revision.text);
+    if (!sameRevision && previous.contentRevision.sentenceExplanations.length) {
+      const notes = previous.contentRevision.sentenceExplanations.flatMap(note => {
+        const shift = shiftFor(note.charStart, note.charEnd);
+        if (shift === undefined) return [];
+        const charStart = note.charStart + shift, charEnd = note.charEnd + shift;
+        if (!sentences.some(s => s.charStart === charStart && s.charEnd === charEnd)) return [];
+        return [{ contentRevisionId: revision.id, charStart, charEnd,
+          explanation: note.explanation, showToLearners: note.showToLearners }];
+      });
+      if (notes.length) await tx.sentenceExplanation.createMany({ data: notes });
+    }
     const words = await tx.wordOccurrence.findMany({ where: { alignmentId: alignment.id } });
     const byStart = new Map(words.map(word => [word.charStart, word]));
     const byEnd = new Map(words.map(word => [word.charEnd, word]));
     const oldWords = new Map(previous.occurrences.map(word => [word.id, word]));
+    const oldSentences = previous.sentences as unknown as SentenceSpan[];
+    const sourceIds = new Set(previous.entries.flatMap(entry => entry.wordClips.map(clip => clip.narrationId)));
+    const sources = new Map<string, SentenceRecording[]>();
+    if (sourceIds.size) {
+      const narrations = await tx.textNarration.findMany({ where: { textId: revision.textId, id: { in: [...sourceIds] } },
+        select: { id: true, requestSettings: true } });
+      for (const source of narrations) {
+        const settings = source.requestSettings as { generationMode?: string; sentences?: SentenceRecording[] };
+        if (settings?.generationMode === 'sentence-assets' && settings.sentences) sources.set(source.id, settings.sentences);
+      }
+    }
+    const retainedClips: Prisma.WordClipCreateManyInput[] = [];
     for (const entry of previous.entries) {
-      const first = byStart.get(oldWords.get(entry.occurrenceId)?.charStart ?? -1);
-      const last = byEnd.get(oldWords.get(entry.endOccurrenceId ?? entry.occurrenceId)?.charEnd ?? -1);
-      if (!first || !last || first.sentenceId !== last.sentenceId) continue;
-      await tx.textVocabularyEntry.create({ data: {
+      const start = oldWords.get(entry.occurrenceId)?.charStart;
+      const end = oldWords.get(entry.endOccurrenceId ?? entry.occurrenceId)?.charEnd;
+      if (start === undefined || end === undefined) continue;
+      const shift = shiftFor(start, end);
+      if (shift === undefined) continue;
+      const first = byStart.get(start + shift);
+      const last = byEnd.get(end + shift);
+      if (!first || !last) continue;
+      if (first.sentenceId !== last.sentenceId) {
+        if (entry.selected) throw new ReaderReleaseError(422, 'A sentence break divides a selected learning phrase. Join those sentences or remove the phrase first.');
+        continue;
+      }
+      const saved = await tx.textVocabularyEntry.create({ data: {
         textId: revision.textId, alignmentId: alignment.id, occurrenceId: first.id,
         endOccurrenceId: first.id === last.id ? null : last.id, selected: entry.selected, recordingId: entry.recordingId,
         translations: { create: entry.translations.map(t => ({ languageCode: t.languageCode, translation: t.translation, usageExample: t.usageExample })) },
       } });
+      const clip = entry.wordClips[0];
+      if (!clip || clip.textId !== revision.textId || clip.alignmentId !== previous.id || clip.occurrenceId !== entry.occurrenceId) continue;
+      const index = mapping.occurrences[first.ordinal].sentenceIndex;
+      const sentence = sentences[index];
+      const old = oldSentences.find(s => s.charStart <= start && end <= s.charEnd);
+      if (!old || !sentence || old.text !== sentence.text || old.charStart + shift !== sentence.charStart) continue;
+      const source = sources.get(clip.narrationId)?.find(s => s.startSample <= clip.startSample && s.endSample >= clip.endSample);
+      if (!source?.assetId || source.text !== sentence.text) continue;
+
+      // Text-only saves have no timeline yet. Keep the original recording
+      // and coordinates until we can verify the take and rebase the cut.
+      let { startSample, endSample } = clip;
+      if (narrationId) {
+        const audio = sentenceAudio[index];
+        if (audio?.assetId !== source.assetId) continue;
+        const offset = audio.startSample - source.startSample;
+        startSample += offset;
+        endSample += offset;
+        const bounds = sentenceClipBounds(audio, mapping.occurrences, first.ordinal, last.ordinal, endSample);
+        if (!bounds || bounds.startSample !== startSample || bounds.endSample !== endSample) continue;
+        await tx.wordOccurrence.update({ where: { id: first.id }, data: { cutStartSample: startSample, cutEndSample: endSample } });
+      }
+      retainedClips.push({ textId: revision.textId, narrationId: narrationId ?? clip.narrationId,
+        alignmentId: alignment.id, occurrenceId: first.id, entryId: saved.id, assetId: clip.assetId, startSample, endSample,
+        edit: clip.edit ?? Prisma.DbNull });
     }
+    if (retainedClips.length) await tx.wordClip.createMany({ data: retainedClips });
   }
   await tx.textWorkspace.updateMany({ where: { textId: revision.textId, currentContentRevisionId: revision.id }, data: { currentAlignmentId: alignment.id, approvedTextReleaseId: null } });
   return alignment;

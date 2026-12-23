@@ -65,8 +65,12 @@ async function changeVocabulary(prisma: PrismaClient, params: {
       });
       // A different phrase is a different meaning. Never reuse a single word's translation accidentally.
       // Historical publications and their translations remain immutable.
-      if (previous && previous.endOccurrenceId !== endOccurrenceId)
+      if (previous && previous.endOccurrenceId !== endOccurrenceId) {
         await tx.textVocabularyTranslation.deleteMany({ where: { entryId: entry.id } });
+        // Drop only the draft link. The immutable file may still be published.
+        await tx.wordClip.deleteMany({ where: { entryId: entry.id } });
+        await tx.wordOccurrence.update({ where: { id: change.occurrenceId }, data: { cutStartSample: null, cutEndSample: null } });
+      }
       if (change.translation !== undefined) {
         await tx.textVocabularyTranslation.deleteMany({ where: { entryId: entry.id, languageCode: 'am' } });
         await tx.textVocabularyTranslation.upsert({ where: { entryId_languageCode: { entryId: entry.id, languageCode: 'hy' } },

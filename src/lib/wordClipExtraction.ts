@@ -20,6 +20,29 @@ export interface CutBoundary {
   endSample: number;
 }
 
+type TimedWord = { charStart: number; charEnd: number; speechStartSample: number | null; speechEndSample: number | null };
+
+// Never use the gap to a different recording to decide a word's cut. Older
+// clips can end partway through the final silence. Keep that exact padding.
+export function sentenceClipBounds(
+  sentence: { charStart: number; charEnd: number; startSample: number; endSample: number },
+  words: TimedWord[], first: number, last: number, savedEnd: number | null,
+) {
+  const previous = words[first - 1], next = words[last + 1];
+  const startSample = previous && previous.charStart >= sentence.charStart ? previous.speechEndSample : sentence.startSample;
+  const speechEnd = words[last].speechEndSample;
+  if (startSample == null || speechEnd == null) return;
+  let endSample = sentence.endSample;
+  if (next && next.charEnd <= sentence.charEnd) {
+    if (next.speechStartSample == null) return;
+    endSample = Math.round((speechEnd + next.speechStartSample) / 2);
+  } else if (savedEnd != null && savedEnd >= speechEnd && savedEnd <= sentence.endSample) {
+    endSample = savedEnd;
+  }
+  if (startSample >= sentence.startSample && endSample <= sentence.endSample && startSample < endSample)
+    return { startSample, endSample };
+}
+
 export type CutBoundaryResult =
   | { status: 'OK'; cuts: CutBoundary[] }
   | { status: 'CUT_REVIEW_REQUIRED'; cuts: [] };

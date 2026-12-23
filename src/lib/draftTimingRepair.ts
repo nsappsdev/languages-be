@@ -79,8 +79,7 @@ export async function refreshDraftTimings(prisma: PrismaClient, textId: string,
       rawAlignment: narration.rawAlignment ?? Prisma.JsonNull,
       requestSettings: sentences ? { ...(narration.requestSettings as object), sentences } as unknown as Prisma.InputJsonValue : narration.requestSettings!,
     } });
-    const alignment = await persistTextMap(tx, revision, mapping, updatedNarration.id,
-      sentences?.map(s => ({ startSample: s.startSample, endSample: s.endSample })));
+    const alignment = await persistTextMap(tx, revision, mapping, updatedNarration.id, sentences);
     await tx.textWorkspace.update({ where: { textId }, data: { currentNarrationId: updatedNarration.id, currentAlignmentId: alignment.id,
       draftVersion: { increment: 1 }, approvedTextReleaseId: null, timingValidationKey: `${TIMING_ALGORITHM_VERSION}:${alignment.id}` } });
     if (repair) await tx.audioJob.update({ where: { id: repair.jobId }, data: { status: 'SUCCEEDED', resultId: alignment.id, leaseUntil: null } });

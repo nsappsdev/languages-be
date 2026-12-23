@@ -4,6 +4,7 @@ import { encodeWav, decodeWav } from '../pcmWav';
 import {
   computeContiguousCutBoundaries,
   extractWordClip,
+  sentenceClipBounds,
   type OccurrenceForCutPolicy,
 } from '../wordClipExtraction';
 
@@ -12,6 +13,21 @@ function wav(samples: number[]) {
 }
 
 describe('wordClipExtraction cut policy', () => {
+  it('keeps final-word cuts independent of neighboring audio and preserves existing trailing silence', () => {
+    const sentence = { charStart: 5, charEnd: 10, startSample: 100, endSample: 200 };
+    const words = [
+      { charStart: 0, charEnd: 3, speechStartSample: 5, speechEndSample: 80 },
+      { charStart: 5, charEnd: 9, speechStartSample: 115, speechEndSample: 160 },
+      { charStart: 11, charEnd: 14, speechStartSample: 202, speechEndSample: 260 },
+    ];
+    for (const leadIn of [0, 5, 50]) {
+      words[2].speechStartSample = 200 + leadIn;
+      assert.deepEqual(sentenceClipBounds(sentence, words, 1, 1, null), { startSample: 100, endSample: 200 });
+      assert.deepEqual(sentenceClipBounds(sentence, words, 1, 1, 181), { startSample: 100, endSample: 181 });
+      assert.equal(sentenceClipBounds(sentence, words, 1, 1, 155)?.endSample, 200);
+    }
+  });
+
   it('computes contiguous nearest-sample-midpoint boundaries covering [0,N]', () => {
     const occurrences: OccurrenceForCutPolicy[] = [
       { ordinal: 0, speechStartSample: 10, speechEndSample: 20 },

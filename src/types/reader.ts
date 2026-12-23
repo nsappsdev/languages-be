@@ -20,7 +20,7 @@ export interface ReaderOccurrence {
     entryId: string;
     translations: { languageCode: string; translation: string }[];
     clip: ReaderAsset;
-    clipSource?: 'VOCABULARY';
+    clipSource?: 'VOCABULARY' | 'EDITED';
     cutStartSample: number;
     cutEndSample: number;
   };

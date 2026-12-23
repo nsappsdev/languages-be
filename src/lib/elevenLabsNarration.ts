@@ -100,7 +100,7 @@ export async function generateNarration(
   if (request.text.length > MAX_NARRATION_CHARACTERS) {
     throw new ProviderError(
       'INVALID_NARRATION_TEXT',
-      `Narration text exceeds the application limit of ${MAX_NARRATION_CHARACTERS} characters.`,
+      `One speech request can contain up to ${MAX_NARRATION_CHARACTERS} characters. Split this sentence at a word boundary.`,
       false,
     );
   }

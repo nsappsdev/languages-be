@@ -74,14 +74,14 @@ describe('elevenLabsNarration adapter', () => {
     );
   });
 
-  it('rejects text over the configured application character limit', async () => {
+  it('identifies an oversized individual speech request', async () => {
     const fetchImpl: ElevenLabsFetch = async () => {
       throw new Error('should not be called');
     };
     const longText = 'a'.repeat(5001);
     await assert.rejects(
       () => generateNarration({ text: longText, voiceId: 'voice-1' }, { apiKey: 'k', fetchImpl }),
-      /limit/i,
+      /5000 characters.*Split this sentence/i,
     );
   });
 
