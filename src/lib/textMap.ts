@@ -1,6 +1,5 @@
-import { diffWordsWithSpace } from 'diff';
 import { Prisma, TextContentRevision } from '@prisma/client';
-import { SentenceSpan, splitSentences } from './sentenceSegmentation';
+import { retainedRanges, SentenceSpan, splitSentences } from './sentenceSegmentation';
 import { TextAlignmentResult } from './textOccurrenceAlignment';
 import { ReaderReleaseError } from './readerRelease';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
@@ -22,21 +21,6 @@ export function mapSourceText(text: string, spans: SentenceSpan[]): TextAlignmen
       speechStartSample: null, speechEndSample: null, mappingStatus: 'UNMAPPED' as const };
   });
   return { status: 'NEEDS_REVIEW', diagnostics: [], occurrences, sentences };
-}
-
-// Copy a selection only when its entire original range survives as one
-// unchanged run. Matching by spelling alone could move it to a different use.
-function retainedRanges(before: string, after: string) {
-  const runs: { start: number; end: number; shift: number }[] = [];
-  let left = 0, right = 0;
-  for (const change of diffWordsWithSpace(before, after, { maxEditLength: 1000 }) ?? []) {
-    const size = change.value.length;
-    if (!change.added && !change.removed)
-      runs.push({ start: left, end: left + size, shift: right - left });
-    if (!change.added) left += size;
-    if (!change.removed) right += size;
-  }
-  return (start: number, end: number) => runs.find(run => run.start <= start && end <= run.end)?.shift;
 }
 
 export async function persistTextMap(tx: Prisma.TransactionClient, revision: TextContentRevision,
@@ -66,7 +50,12 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
   })) });
   if (previous && previous.contentRevision.sourceLanguage === revision.sourceLanguage) {
     const sameRevision = previous.contentRevisionId === revision.id;
-    const shiftFor = sameRevision ? () => 0 : retainedRanges(previous.contentRevision.text, revision.text);
+    const ranges = sameRevision ? [] : retainedRanges(previous.contentRevision.text, revision.text, revision.sourceLanguage);
+    if (!ranges && (previous.entries.length || previous.contentRevision.sentenceExplanations.length))
+      throw new ReaderReleaseError(422, 'Too many changes to safely match vocabulary and explanations. Save smaller edits.');
+    // Never attach a translation to a different occurrence just because it has the same spelling.
+    const shiftFor = (start: number, end: number) => sameRevision ? 0
+      : ranges?.find(run => run.start <= start && end <= run.end)?.shift;
     if (!sameRevision && previous.contentRevision.sentenceExplanations.length) {
       const notes = previous.contentRevision.sentenceExplanations.flatMap(note => {
         const shift = shiftFor(note.charStart, note.charEnd);

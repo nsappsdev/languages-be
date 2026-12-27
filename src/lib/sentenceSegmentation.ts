@@ -1,4 +1,4 @@
-import { diffWordsWithSpace } from 'diff';
+import { diffArrays, diffWordsWithSpace } from 'diff';
 
 export interface SentenceSpan {
   text: string;
@@ -40,6 +40,45 @@ export function splitSentences(text: string, language = 'en', endOffsets?: numbe
   });
 }
 
+/** Keep both comparisons bounded. A large paste can exhaust the word diff
+ * even when entire sentences on either side or in the middle are unchanged. */
+export function retainedRanges(before: string, after: string, language: string) {
+  const runs: { start: number; end: number; shift: number }[] = [];
+  const limit = { maxEditLength: 1000 };
+  const changes = diffWordsWithSpace(before, after, limit);
+  let left = 0, right = 0;
+  if (changes) {
+    for (const change of changes) {
+      const size = change.value.length;
+      if (!change.added && !change.removed)
+        runs.push({ start: left, end: left + size, shift: right - left });
+      if (!change.added) left += size;
+      if (!change.removed) right += size;
+    }
+    return runs;
+  }
+
+  const oldSpans = splitSentences(before, language);
+  const newSpans = splitSentences(after, language);
+  const sentences = diffArrays(oldSpans.map(s => s.text), newSpans.map(s => s.text), limit);
+  if (!sentences) return;
+  for (const change of sentences) {
+    if (change.added) right += change.count;
+    else if (change.removed) left += change.count;
+    else for (let i = 0; i < change.count; i++) {
+      const { charStart, charEnd } = oldSpans[left++];
+      const shift = newSpans[right++].charStart - charStart;
+      const previous = runs[runs.length - 1];
+      // A reviewed join can span several natural sentences. Only bridge an identical gap.
+      if (previous && previous.shift === shift &&
+          before.slice(previous.end, charStart) === after.slice(previous.end + shift, charStart + shift))
+        previous.end = charEnd;
+      else runs.push({ start: charStart, end: charEnd, shift });
+    }
+  }
+  return runs.length ? runs : undefined;
+}
+
 /** Keep reviewed splits and joins where their surrounding source survived the edit.
  * New and replaced passages still get the ordinary sentence detector. */
 export function revisedSentenceEnds(before: string, after: string, language: string, ends: number[]) {
@@ -50,19 +89,13 @@ export function revisedSentenceEnds(before: string, after: string, language: str
   const splits = [...savedEnds].filter(end => !oldEnds.has(end));
   const joins = [...oldEnds].filter(end => !savedEnds.has(end));
   if (!splits.length && !joins.length) return;
-  const changes = diffWordsWithSpace(before, after, { maxEditLength: 1000 });
-  if (!changes) return;
+  const ranges = retainedRanges(before, after, language);
+  if (!ranges) return;
   const result = new Set(splitSentences(after, language).map(span => span.charEnd));
-  let left = 0, right = 0;
-  for (const change of changes) {
-    const size = change.value.length;
-    if (!change.added && !change.removed) {
-      const retained = (end: number) => left < end && end <= left + size;
-      for (const end of splits.filter(retained)) result.add(right + end - left);
-      for (const end of joins.filter(retained)) result.delete(right + end - left);
-    }
-    if (!change.added) left += size;
-    if (!change.removed) right += size;
+  for (const range of ranges) {
+    const retained = (end: number) => range.start < end && end <= range.end;
+    for (const end of splits.filter(retained)) result.add(end + range.shift);
+    for (const end of joins.filter(retained)) result.delete(end + range.shift);
   }
   const offsets = [...result].filter(end => end < after.trimEnd().length).sort((a, b) => a - b);
   offsets.push(after.length);

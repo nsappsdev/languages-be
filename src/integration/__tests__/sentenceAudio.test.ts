@@ -412,6 +412,34 @@ describe('sentence generation through authoring API', () => {
     assert.equal(calls.length, 0);
   });
 
+  it('retains a phrase and explanation between two large replacements and rejects an unsafe remap', async () => {
+    const passage = (word: string) => word.repeat(260).trim() + '.';
+    const source = (word: string) => [passage(word), 'We look up.', passage(word)].join(' ');
+    const { base } = await create(source('Old '));
+    const original = (await api(base + '/occurrences')).body;
+    const look = original.occurrences[261];
+    const up = original.occurrences[262];
+    assert.equal((await api(base + '/vocabulary/import', 'POST', {
+      alignmentId: original.alignmentId, expectedDraftVersion: original.draftVersion,
+      entries: [{ occurrenceId: look.id, endOccurrenceId: up.id, translation: 'վեր նայել' }],
+    })).status, 200);
+    const saved = (await api(base)).body.text;
+    assert.equal((await api(base + '/sentences/sentence-1/explanation', 'PUT', {
+      contentRevisionId: saved.contentRevision.id, expectedDraftVersion: saved.draftVersion,
+      sentenceId: 'sentence-1', explanation: 'Look upwards', showToLearners: true,
+    })).status, 200);
+    assert.equal((await api(base + '/content-revisions', 'POST', { text: source('Longer ') })).status, 201);
+    const updated = (await api(base)).body.text;
+    assert.equal(updated.sentenceExplanations[0].explanation, 'Look upwards');
+    const words = (await api(base + '/occurrences')).body.occurrences;
+    assert.equal(words[261].translations[0].translation, 'վեր նայել');
+    assert.equal(words[261].endOccurrenceId, words[262].id);
+    const unsafe = await api(base + '/content-revisions', 'POST', { text: passage('Other ') + ' ' + passage('Other ') });
+    assert.equal(unsafe.status, 422);
+    assert.match(unsafe.body.message, /smaller edits/);
+    assert.equal((await api(base)).body.text.contentRevision.id, updated.contentRevision.id);
+  });
+
   it('reuses previous recordings after two edits and publishes with only two new speech requests', async () => {
     const source = 'A first line. A red fox. The middle, still here. A green tree. The end.';
     const { base, lesson, workspace } = await create(source);

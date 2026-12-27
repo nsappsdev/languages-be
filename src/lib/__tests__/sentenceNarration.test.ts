@@ -5,6 +5,15 @@ import { assembleSentences, mapSentenceRecordings } from '../sentenceNarration';
 import { buildTextAlignment } from '../textOccurrenceAlignment';
 
 describe('sentence audio boundaries and assembly', () => {
+  it('preserves reviewed splits and joins after a large replacement', () => {
+    const tail = 'Keep, going. Also here.';
+    const before = 'Old '.repeat(501) + 'end. ' + tail;
+    const after = 'Newer '.repeat(501) + 'end. ' + tail;
+    const ends = [before.indexOf('end.') + 4, before.indexOf('Keep,') + 5, before.length];
+    const updated = revisedSentenceEnds(before, after, 'en', ends);
+    assert.deepEqual(splitSentences(after, 'en', updated).slice(1).map(s => s.text), ['Keep,', 'going. Also here.']);
+  });
+
   it('moves custom splits and joins past inserted text while detecting new sentences', () => {
     const original = 'First. Keep, going. Also here. Last.';
     const after = 'Inserted. First. Keep, going. Also here. Last.';
