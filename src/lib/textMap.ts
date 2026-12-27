@@ -27,7 +27,9 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
   mapping: TextAlignmentResult, narrationId: string | null = null,
   sentenceAudio: SentenceRecording[] = []) {
   const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: revision.textId } });
-  const previous = workspace.currentAlignmentId ? await tx.textAlignment.findUnique({
+  // A late recording for a superseded revision is history only. Never map
+  // the active draft's vocabulary or explanations back into that revision.
+  const previous = workspace.currentContentRevisionId === revision.id && workspace.currentAlignmentId ? await tx.textAlignment.findUnique({
     where: { id: workspace.currentAlignmentId }, include: {
       contentRevision: { select: { text: true, sourceLanguage: true, sentenceExplanations: true } },
       occurrences: true, entries: { where: { archivedAt: null }, include: {
@@ -44,7 +46,7 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     diagnostics: mapping.diagnostics as unknown as Prisma.InputJsonValue,
   } });
   await tx.wordOccurrence.createMany({ data: mapping.occurrences.map(word => ({
-    alignmentId: alignment.id, ordinal: word.ordinal, sentenceId: `sentence-${word.sentenceIndex}`,
+    alignmentId: alignment.id, ordinal: word.ordinal, sentenceId: sentences[word.sentenceIndex]?.id ?? 'unassigned',
     charStart: word.charStart, charEnd: word.charEnd, surfaceText: word.surfaceText, normalizedText: word.normalizedText,
     speechStartSample: word.speechStartSample, speechEndSample: word.speechEndSample, mappingStatus: word.mappingStatus,
   })) });

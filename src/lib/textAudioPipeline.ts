@@ -67,10 +67,23 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
           inputTextSha256: contentRevision.textSha256, rawAlignment: Prisma.JsonNull,
         } });
         const alignment = await persistTextMap(tx, contentRevision, state.mapping, narration.id, state.sentences);
-        await tx.textWorkspace.updateMany({ where: { textId: job.textId, currentContentRevisionId: contentRevision.id }, data: {
+        const updated = await tx.textWorkspace.updateMany({ where: { textId: job.textId, currentContentRevisionId: contentRevision.id }, data: {
           currentNarrationId: narration.id, currentAlignmentId: alignment.id, approvedTextReleaseId: null, draftVersion: { increment: 1 },
         } });
         await completeJob(tx, job.id, { resultId: alignment.id });
+        if (updated.count && state.mapping.status === 'OK') {
+          // Finalize derived clips before the admin sees the successful job. Keep
+          // paid takes if a local cut fails so Prepare can retry without speech.
+          await tx.$executeRaw`SAVEPOINT sentence_clips`;
+          try {
+            const draft = await inspectReaderDraft(tx, job.textId);
+            if (draft.readiness.narrationValid && draft.readiness.alignmentStatus === 'OK' && !draft.readiness.selectedMissingTranslationCount)
+              await extractMissingClips(tx, draft);
+          } catch (error) {
+            await tx.$executeRaw`ROLLBACK TO SAVEPOINT sentence_clips`;
+            console.warn('Unable to prepare word clips for narration job', job.id, error);
+          }
+        }
       }, { timeout: 60000 });
     } catch (error) {
       const failure = error instanceof SentenceFailure || error instanceof ProviderError ? error : null;
@@ -149,39 +162,7 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
       frameCount: result.audio.frameCount,
     });
 
-    const sentencesWithIds = mapping.sentences.map((sentence, index) => ({
-      id: `sentence-${index}`,
-      ...sentence,
-    }));
-
-    const alignment = await tx.textAlignment.create({
-      data: {
-        textId: job.textId,
-        contentRevisionId: contentRevision.id,
-        narrationId: narration.id,
-        algorithmVersion: TIMING_ALGORITHM_VERSION,
-        status: mapping.status,
-        sentences: sentencesWithIds as any,
-        diagnostics: mapping.diagnostics as any,
-      },
-    });
-
-    if (mapping.occurrences.length) {
-      await tx.wordOccurrence.createMany({
-        data: mapping.occurrences.map((occurrence) => ({
-          alignmentId: alignment.id,
-          ordinal: occurrence.ordinal,
-          sentenceId: sentencesWithIds[occurrence.sentenceIndex]?.id ?? 'unassigned',
-          charStart: occurrence.charStart,
-          charEnd: occurrence.charEnd,
-          surfaceText: occurrence.surfaceText,
-          normalizedText: occurrence.normalizedText,
-          speechStartSample: occurrence.speechStartSample,
-          speechEndSample: occurrence.speechEndSample,
-          mappingStatus: occurrence.mappingStatus,
-        })),
-      });
-    }
+    const alignment = await persistTextMap(tx, contentRevision, mapping, narration.id);
 
     // A completed job belongs to its saved revision, even if the admin has edited meanwhile.
     await tx.textWorkspace.updateMany({

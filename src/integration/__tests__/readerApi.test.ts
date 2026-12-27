@@ -5,11 +5,11 @@ import crypto from 'crypto';
 import { startTestServer, createTestAdminUser, prisma, config, TestServer } from './helpers/authoringTestApp';
 import { installFakeElevenLabsFetch } from './helpers/fakeElevenLabsFetch';
 import { saveContentRevision } from '../../lib/textWorkspaces';
-import { runLegacyNarrationTestJob as runGenerateNarrationJob } from './helpers/legacyClips';
+import { runGenerateNarrationJob as runSentenceJob } from '../../lib/textAudioPipeline';
 import { setSelection, setTranslations } from '../../lib/textVocabulary';
 import { readAudioAssetRange, writeAudioAsset } from '../../lib/audioAssetStorage';
 import { decodeWav } from '../../lib/pcmWav';
-import { prepareLegacyClips } from './helpers/legacyClips';
+import { prepareLegacyClips, runLegacyNarrationTestJob } from './helpers/legacyClips';
 
 // Explicit synthetic ElevenLabs provider mock. No external network or paid calls.
 describe('atomic lesson publication and unchanged mobile reader contract', () => {
@@ -29,12 +29,12 @@ describe('atomic lesson publication and unchanged mobile reader contract', () =>
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: response.status, body: await response.json().catch(() => null) as any };
   }
-  async function generate(lessonId: string, textId: string) {
+  async function generate(lessonId: string, textId: string, run = runLegacyNarrationTestJob) {
     const ws = await prisma.textWorkspace.findUniqueOrThrow({ where: { textId } });
     const requested = await api(`/admin/lessons/${lessonId}/texts/${textId}/narration-jobs`, 'POST', { contentRevisionId: ws.currentContentRevisionId }, admin.token, { 'Idempotency-Key': crypto.randomUUID() });
     assert.equal(requested.status, 202);
     const job = await prisma.audioJob.update({ where: { id: requested.body.job.id }, data: { status: 'RUNNING' } });
-    await runGenerateNarrationJob(prisma, job);
+    await run(prisma, job);
     assert.equal((await prisma.audioJob.findUniqueOrThrow({ where: { id: job.id } })).status, 'SUCCEEDED');
     return prisma.textWorkspace.findUniqueOrThrow({ where: { textId } });
   }
@@ -153,12 +153,15 @@ describe('atomic lesson publication and unchanged mobile reader contract', () =>
     assert.equal(ws.currentNarrationId, t.ws.currentNarrationId); assert.equal(ws.currentAlignmentId, t.ws.currentAlignmentId);
     assert.equal((await f.publish()).status, 422);
     assert.equal((await api(`/learner/publications/${first.body.publicationId}`, 'GET', undefined, learnerToken)).status, 200);
-    await runGenerateNarrationJob(prisma, await prisma.audioJob.update({ where: { id: queued.body.job.id }, data: { status: 'RUNNING' } }));
-    // Sentence regeneration now retains selections. This historical fixture
-    // needs fresh legacy clips at the new narration boundaries before publishing.
+    await runLegacyNarrationTestJob(prisma, await prisma.audioJob.update({ where: { id: queued.body.job.id }, data: { status: 'RUNNING' } }));
+    // A legacy full-track job needs fresh cuts, but must retain the two selected entries.
+    assert.equal((await f.publish()).status, 422);
     await prepareLegacyClips(prisma, t.id);
     const second = await f.publish(); assert.equal(second.status, 201);
     assert.notEqual(second.body.publicationId, first.body.publicationId);
+    const current = await api(`/learner/publications/${second.body.publicationId}`, 'GET', undefined, learnerToken);
+    assert.deepEqual(current.body.manifest.texts[0].occurrences.flatMap((o: any) =>
+      o.learning?.translations.map((t: any) => t.translation) ?? []), ['կատու', 'երկրորդ կատու']);
   });
 
   it('preserves unchanged release identity, contextual state and private audio across republishing; unpublish withdraws all versions', async () => {
@@ -195,12 +198,69 @@ describe('atomic lesson publication and unchanged mobile reader contract', () =>
     assert.equal((await api('/lessons/' + f.lesson.id)).body.lesson.status, 'DRAFT');
   });
 
+  it('keeps individual learner choices for retained spans across edited releases and leaves new duplicates alone', async () => {
+    const f = await fixture(); const t = f.texts[0];
+    const manifest = async (id: string) => (await api(`/learner/publications/${id}`, 'GET', undefined, learnerToken)).body;
+    const first = (await f.publish()).body.publicationId;
+    const original = (await manifest(first)).manifest.texts[0];
+    const clientUpdatedAt = new Date().toISOString();
+    for (const [index, cat] of t.cats.entries()) {
+      assert.equal((await api('/learner/word-state', 'PUT', { publicationId: first,
+        textReleaseId: original.textReleaseId, occurrenceId: cat.id, clientUpdatedAt,
+        status: index ? 'LEARNED' : 'LEARNING' }, learnerToken)).status, 200);
+    }
+    const pinned = await manifest(first);
+    // A title-only publication reuses the release, so rows may refer to an older publication.
+    await api(`/lessons/${f.lesson.id}`, 'PATCH', { title: 'Edited title' });
+    assert.equal((await f.publish()).status, 201);
+    await saveContentRevision(prisma, { textId: t.id, actorId: admin.user.id, sourceLanguage: 'en',
+      text: 'Today, A cat sees a cat. Another cat sleeps.' });
+    const ws = await generate(f.lesson.id, t.id, runSentenceJob);
+    const cats = await prisma.wordOccurrence.findMany({ where: { alignmentId: ws.currentAlignmentId!, surfaceText: 'cat' }, orderBy: { ordinal: 'asc' } });
+    const [added] = await setSelection(prisma, { textId: t.id, alignmentId: ws.currentAlignmentId!, changes: [{ occurrenceId: cats[2].id, selected: true }] });
+    await setTranslations(prisma, { textId: t.id, entryId: added.id, translations: [{ languageCode: 'hy', translation: 'կատու' }] });
+    await prepareLegacyClips(prisma, t.id);
+    const updated = await f.publish();
+    assert.equal(updated.status, 201);
+    const current = await manifest(updated.body.publicationId);
+    const release = current.manifest.texts[0].textReleaseId;
+    assert.notEqual(release, original.textReleaseId);
+    assert.equal(current.words.length, 2);
+    for (const word of current.words) {
+      assert.equal(word.clientUpdatedAt, clientUpdatedAt);
+      assert.equal(word.publicationId, updated.body.publicationId);
+      assert.equal(word.textReleaseId, release);
+    }
+    const library = (await api('/learner/words', 'GET', undefined, learnerToken)).body.words;
+    assert.deepEqual(library.filter((item: any) => item.textReleaseId === release).map((item: any) => item.status),
+      ['LEARNING', 'LEARNED', 'NEW']);
+    assert.equal((await api(`/learner/publications/${updated.body.publicationId}`)).body.words.length, 0);
+    assert.deepEqual(await manifest(first), pinned);
+  });
+
+  it('does not copy a word choice to a new phrase starting at that same occurrence', async () => {
+    const f = await fixture(); const t = f.texts[0];
+    const first = await f.publish();
+    const path = `/learner/publications/${first.body.publicationId}/activate-vocabulary`;
+    assert.equal((await api(path, 'POST', { clientUpdatedAt: new Date().toISOString() }, learnerToken)).status, 200);
+    const alignmentId = t.ws.currentAlignmentId!;
+    const verb = await prisma.wordOccurrence.findFirstOrThrow({ where: { alignmentId, surfaceText: 'sees' } });
+    const [phrase] = await setSelection(prisma, { textId: t.id, alignmentId,
+      changes: [{ occurrenceId: t.cats[0].id, endOccurrenceId: verb.id, selected: true }] });
+    await setTranslations(prisma, { textId: t.id, entryId: phrase.id, translations: [{ languageCode: 'hy', translation: 'կատուն տեսնում է' }] });
+    await prepareLegacyClips(prisma, t.id);
+    const updated = await f.publish();
+    assert.equal(updated.status, 201);
+    const manifest = await api(`/learner/publications/${updated.body.publicationId}`, 'GET', undefined, learnerToken);
+    assert.deepEqual(manifest.body.words.map((word: any) => word.occurrenceId), [t.cats[1].id]);
+  });
+
   it('retains a late narration as history without attaching it to an edited text', async () => {
     const f = await fixture(); const t = f.texts[0];
     const late = await prisma.audioJob.create({ data: { textId: t.id, kind: 'GENERATE_NARRATION', status: 'RUNNING', actorId: admin.user.id,
       idempotencyKey: crypto.randomUUID(), requestHash: 'test', requestPayload: { contentRevisionId: t.ws.currentContentRevisionId, voiceId: 'synthetic-mock' } } });
     const revised = await saveContentRevision(prisma, { textId: t.id, actorId: admin.user.id, text: 'New words now.', sourceLanguage: 'en' });
-    await runGenerateNarrationJob(prisma, late);
+    await runLegacyNarrationTestJob(prisma, late);
     const workspace = await prisma.textWorkspace.findUniqueOrThrow({ where: { textId: t.id } });
     assert.equal(workspace.currentContentRevisionId, revised.revision.id);
     assert.equal(workspace.currentNarrationId, null); assert.equal(workspace.currentAlignmentId, revised.workspace.currentAlignmentId);
