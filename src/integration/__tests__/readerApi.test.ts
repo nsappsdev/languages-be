@@ -238,6 +238,30 @@ describe('atomic lesson publication and unchanged mobile reader contract', () =>
     assert.deepEqual(await manifest(first), pinned);
   });
 
+  it('keeps translations and learner status on the original sentence when the new opening repeats its first words', async () => {
+    const f = await fixture();
+    const t = f.texts[0];
+    const first = await f.publish();
+    const previous = await api(`/learner/publications/${first.body.publicationId}`, 'GET', undefined, learnerToken);
+    assert.equal((await api('/learner/word-state', 'PUT', { publicationId: first.body.publicationId,
+      textReleaseId: previous.body.manifest.texts[0].textReleaseId, occurrenceId: t.cats[0].id,
+      status: 'LEARNED', clientUpdatedAt: new Date().toISOString() }, learnerToken)).status, 200);
+    await saveContentRevision(prisma, { textId: t.id, actorId: admin.user.id, sourceLanguage: 'en',
+      text: 'A cat sleeps. A cat sees a cat.' });
+    const ws = await generate(f.lesson.id, t.id, runSentenceJob);
+    const alignmentId = ws.currentAlignmentId!;
+    const cats = await prisma.wordOccurrence.findMany({ where: { alignmentId, surfaceText: 'cat' }, orderBy: { ordinal: 'asc' } });
+    const [added] = await setSelection(prisma, { textId: t.id, alignmentId, changes: [{ occurrenceId: cats[0].id, selected: true }] });
+    await setTranslations(prisma, { textId: t.id, entryId: added.id, translations: [{ languageCode: 'hy', translation: 'նոր կատու' }] });
+    await prepareLegacyClips(prisma, t.id);
+    const updated = await f.publish();
+    assert.equal(updated.status, 201);
+    const current = await api(`/learner/publications/${updated.body.publicationId}`, 'GET', undefined, learnerToken);
+    const words = current.body.manifest.texts[0].occurrences.filter((word: any) => word.learning);
+    assert.deepEqual(words.map((word: any) => word.learning.translations[0].translation), ['նոր կատու', 'կատու', 'երկրորդ կատու']);
+    assert.deepEqual(current.body.words.map((word: any) => [word.occurrenceId, word.status]), [[cats[1].id, 'LEARNED']]);
+  });
+
   it('does not copy a word choice to a new phrase starting at that same occurrence', async () => {
     const f = await fixture(); const t = f.texts[0];
     const first = await f.publish();

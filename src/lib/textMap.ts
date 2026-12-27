@@ -52,7 +52,14 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
   })) });
   if (previous && previous.contentRevision.sourceLanguage === revision.sourceLanguage) {
     const sameRevision = previous.contentRevisionId === revision.id;
-    const ranges = sameRevision ? [] : retainedRanges(previous.contentRevision.text, revision.text, revision.sourceLanguage);
+    const oldWords = new Map(previous.occurrences.map(word => [word.id, word]));
+    const protectedSpans = previous.entries.flatMap(entry => {
+      const start = oldWords.get(entry.occurrenceId);
+      const end = oldWords.get(entry.endOccurrenceId ?? entry.occurrenceId);
+      return start && end ? [{ charStart: start.charStart, charEnd: end.charEnd }] : [];
+    });
+    const ranges = sameRevision ? [] : retainedRanges(previous.contentRevision.text, revision.text, revision.sourceLanguage,
+      [...protectedSpans, ...previous.contentRevision.sentenceExplanations]);
     if (!ranges && (previous.entries.length || previous.contentRevision.sentenceExplanations.length))
       throw new ReaderReleaseError(422, 'Too many changes to safely match vocabulary and explanations. Save smaller edits.');
     // Never attach a translation to a different occurrence just because it has the same spelling.
@@ -72,7 +79,6 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     const words = await tx.wordOccurrence.findMany({ where: { alignmentId: alignment.id } });
     const byStart = new Map(words.map(word => [word.charStart, word]));
     const byEnd = new Map(words.map(word => [word.charEnd, word]));
-    const oldWords = new Map(previous.occurrences.map(word => [word.id, word]));
     const oldSentences = previous.sentences as unknown as SentenceSpan[];
     const sourceIds = new Set(previous.entries.flatMap(entry => entry.wordClips.map(clip => clip.narrationId)));
     const sources = new Map<string, SentenceRecording[]>();

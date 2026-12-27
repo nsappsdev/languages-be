@@ -1,10 +1,32 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
+import { retainedRanges, revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
 import { assembleSentences, mapSentenceRecordings } from '../sentenceNarration';
 import { buildTextAlignment } from '../textOccurrenceAlignment';
 
 describe('sentence audio boundaries and assembly', () => {
+  it('anchors an unchanged sentence before matching a shared opening phrase', () => {
+    const text = 'The bank approves loans.';
+    const added = 'The bank of the river is wet. ';
+    const runs = retainedRanges(text, added + text, 'en');
+    assert.deepEqual(runs, [{ start: 0, end: text.length, shift: added.length }]);
+  });
+
+  it('retains phrases in small edits next to a large replacement', () => {
+    const before = 'Keep this. We look up. ' + 'Old '.repeat(510) + 'end.';
+    const after = 'Keep this. We look up today. ' + 'New '.repeat(510) + 'end.';
+    const from = before.indexOf('look up');
+    const runs = retainedRanges(before, after, 'en');
+    assert.ok(runs?.some(run => run.start <= from && run.end >= from + 7 && run.shift === 0));
+  });
+
+  it('rejects an unresolved protected span even if another whole sentence matches', () => {
+    const before = 'Keep this. ' + 'Old '.repeat(510) + 'look up.';
+    const after = 'Keep this. ' + 'New '.repeat(510) + 'look up.';
+    const span = { charStart: before.indexOf('look up'), charEnd: before.length - 1 };
+    assert.equal(retainedRanges(before, after, 'en', [span]), undefined);
+  });
+
   it('preserves reviewed splits and joins after a large replacement', () => {
     const tail = 'Keep, going. Also here.';
     const before = 'Old '.repeat(501) + 'end. ' + tail;
