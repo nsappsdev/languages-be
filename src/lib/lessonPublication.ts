@@ -8,6 +8,7 @@ import { extractWordClip } from './wordClipExtraction';
 import { readAudioAssetRange, writeAudioAsset } from './audioAssetStorage';
 import { ReaderManifest, ReaderText } from '../types/reader';
 import { indexPublishedVocabulary } from './vocabularyLibrary';
+import { retainedRanges } from './sentenceSegmentation';
 
 type Draft = Awaited<ReturnType<typeof inspectReaderDraft>>;
 
@@ -46,6 +47,33 @@ export async function extractMissingClips(tx: Prisma.TransactionClient, draft: D
     await tx.wordOccurrence.update({ where: { id: occurrenceId }, data: { cutStartSample: cut.startSample, cutEndSample: cut.endSample } });
     if (draft.sentenceOnly) await tx.textVocabularyEntry.update({ where: { id: entry.id }, data: { recordingId: null } });
   }
+}
+
+async function carryWordStates(tx: Prisma.TransactionClient, publicationId: string, before: ReaderText, after: ReaderText) {
+  if (before.sourceLanguage !== after.sourceLanguage || !before.occurrences.some(o => o.learning)) return;
+  // Match the same retained source spans as draft vocabulary, including the full
+  // phrase. Neither repeated spellings nor the first word of a phrase identify it.
+  const selected = new Map(after.occurrences.filter(o => o.learning).map(o => [o.charStart, o]));
+  if (!selected.size) return;
+  const ranges = retainedRanges(before.text, after.text, before.sourceLanguage);
+  if (!ranges) return;
+  const ids = new Map<string, string>();
+  for (const word of before.occurrences) {
+    if (!word.learning) continue;
+    const shift = ranges.find(run => run.start <= word.charStart && word.charEnd <= run.end)?.shift;
+    if (shift === undefined) continue;
+    const next = selected.get(word.charStart + shift);
+    if (next && next.charEnd === word.charEnd + shift && next.text === word.text) ids.set(word.id, next.id);
+  }
+  if (!ids.size) return;
+  // Copy all learners in one statement without loading their data into the
+  // publisher. Prior releases stay intact for sessions pinned to older audio.
+  await tx.$executeRaw`
+    INSERT INTO "ReaderWordState" ("userId", "publicationId", "textReleaseId", "occurrenceId", "status", "clientUpdatedAt", "updatedAt")
+    SELECT state."userId", ${publicationId}, ${after.textReleaseId}, ids.value, state.status, state."clientUpdatedAt", NOW()
+    FROM "ReaderWordState" state
+    JOIN jsonb_each_text(${JSON.stringify(Object.fromEntries(ids))}::jsonb) ids ON ids.key = state."occurrenceId"
+    WHERE state."textReleaseId" = ${before.textReleaseId}`;
 }
 
 export async function publishLesson(prisma: PrismaClient, lessonId: string, actorId: string) {
@@ -102,6 +130,10 @@ export async function publishLesson(prisma: PrismaClient, lessonId: string, acto
       return { publicationId: previous.id, replay: true };
     const created = await tx.lessonPublication.create({ data: { lessonId, authorId: actorId,
       manifest: manifest as unknown as Prisma.InputJsonValue, assetIds: [...new Set(texts.flatMap(readerAssetIds))] } });
+    for (const text of texts) {
+      const old = previousTexts.find(t => t.textId === text.textId);
+      if (old && old.textReleaseId !== text.textReleaseId) await carryWordStates(tx, created.id, old, text);
+    }
     await tx.lesson.update({ where: { id: lessonId }, data: { currentPublicationId: created.id, publishedAt: new Date() } });
     return { publicationId: created.id, replay: false };
   }, { timeout: 60000, maxWait: 60000 });

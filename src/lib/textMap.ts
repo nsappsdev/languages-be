@@ -1,6 +1,5 @@
-import { diffWordsWithSpace } from 'diff';
 import { Prisma, TextContentRevision } from '@prisma/client';
-import { SentenceSpan, splitSentences } from './sentenceSegmentation';
+import { retainedRanges, SentenceSpan, splitSentences } from './sentenceSegmentation';
 import { TextAlignmentResult } from './textOccurrenceAlignment';
 import { ReaderReleaseError } from './readerRelease';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
@@ -24,26 +23,13 @@ export function mapSourceText(text: string, spans: SentenceSpan[]): TextAlignmen
   return { status: 'NEEDS_REVIEW', diagnostics: [], occurrences, sentences };
 }
 
-// Copy a selection only when its entire original range survives as one
-// unchanged run. Matching by spelling alone could move it to a different use.
-function retainedRanges(before: string, after: string) {
-  const runs: { start: number; end: number; shift: number }[] = [];
-  let left = 0, right = 0;
-  for (const change of diffWordsWithSpace(before, after, { maxEditLength: 1000 }) ?? []) {
-    const size = change.value.length;
-    if (!change.added && !change.removed)
-      runs.push({ start: left, end: left + size, shift: right - left });
-    if (!change.added) left += size;
-    if (!change.removed) right += size;
-  }
-  return (start: number, end: number) => runs.find(run => run.start <= start && end <= run.end)?.shift;
-}
-
 export async function persistTextMap(tx: Prisma.TransactionClient, revision: TextContentRevision,
   mapping: TextAlignmentResult, narrationId: string | null = null,
   sentenceAudio: SentenceRecording[] = []) {
   const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: revision.textId } });
-  const previous = workspace.currentAlignmentId ? await tx.textAlignment.findUnique({
+  // A late recording for a superseded revision is history only. Never map
+  // the active draft's vocabulary or explanations back into that revision.
+  const previous = workspace.currentContentRevisionId === revision.id && workspace.currentAlignmentId ? await tx.textAlignment.findUnique({
     where: { id: workspace.currentAlignmentId }, include: {
       contentRevision: { select: { text: true, sourceLanguage: true, sentenceExplanations: true } },
       occurrences: true, entries: { where: { archivedAt: null }, include: {
@@ -60,13 +46,25 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     diagnostics: mapping.diagnostics as unknown as Prisma.InputJsonValue,
   } });
   await tx.wordOccurrence.createMany({ data: mapping.occurrences.map(word => ({
-    alignmentId: alignment.id, ordinal: word.ordinal, sentenceId: `sentence-${word.sentenceIndex}`,
+    alignmentId: alignment.id, ordinal: word.ordinal, sentenceId: sentences[word.sentenceIndex]?.id ?? 'unassigned',
     charStart: word.charStart, charEnd: word.charEnd, surfaceText: word.surfaceText, normalizedText: word.normalizedText,
     speechStartSample: word.speechStartSample, speechEndSample: word.speechEndSample, mappingStatus: word.mappingStatus,
   })) });
   if (previous && previous.contentRevision.sourceLanguage === revision.sourceLanguage) {
     const sameRevision = previous.contentRevisionId === revision.id;
-    const shiftFor = sameRevision ? () => 0 : retainedRanges(previous.contentRevision.text, revision.text);
+    const oldWords = new Map(previous.occurrences.map(word => [word.id, word]));
+    const protectedSpans = previous.entries.flatMap(entry => {
+      const start = oldWords.get(entry.occurrenceId);
+      const end = oldWords.get(entry.endOccurrenceId ?? entry.occurrenceId);
+      return start && end ? [{ charStart: start.charStart, charEnd: end.charEnd }] : [];
+    });
+    const ranges = sameRevision ? [] : retainedRanges(previous.contentRevision.text, revision.text, revision.sourceLanguage,
+      [...protectedSpans, ...previous.contentRevision.sentenceExplanations]);
+    if (!ranges && (previous.entries.length || previous.contentRevision.sentenceExplanations.length))
+      throw new ReaderReleaseError(422, 'Too many changes to safely match vocabulary and explanations. Save smaller edits.');
+    // Never attach a translation to a different occurrence just because it has the same spelling.
+    const shiftFor = (start: number, end: number) => sameRevision ? 0
+      : ranges?.find(run => run.start <= start && end <= run.end)?.shift;
     if (!sameRevision && previous.contentRevision.sentenceExplanations.length) {
       const notes = previous.contentRevision.sentenceExplanations.flatMap(note => {
         const shift = shiftFor(note.charStart, note.charEnd);
@@ -81,7 +79,6 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     const words = await tx.wordOccurrence.findMany({ where: { alignmentId: alignment.id } });
     const byStart = new Map(words.map(word => [word.charStart, word]));
     const byEnd = new Map(words.map(word => [word.charEnd, word]));
-    const oldWords = new Map(previous.occurrences.map(word => [word.id, word]));
     const oldSentences = previous.sentences as unknown as SentenceSpan[];
     const sourceIds = new Set(previous.entries.flatMap(entry => entry.wordClips.map(clip => clip.narrationId)));
     const sources = new Map<string, SentenceRecording[]>();
