@@ -12,11 +12,12 @@ export class LessonTextLimitError extends Error {
   }
 }
 
-export async function assertLessonTextLength(db: Prisma.TransactionClient, text: string) {
+export async function validateLessonText(db: Prisma.TransactionClient, text: string) {
   const settings = await db.appSettings.findUnique({
     where: { id: 'global' },
-    select: { maxLessonTextCharacters: true },
+    select: { maxLessonTextCharacters: true, lessonSplitPunctuation: true },
   });
   const limit = settings?.maxLessonTextCharacters ?? DEFAULT_LESSON_TEXT_LIMIT;
   if (text.length > limit) throw new LessonTextLimitError(limit);
+  return settings;
 }

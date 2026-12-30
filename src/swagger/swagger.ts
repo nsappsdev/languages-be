@@ -655,11 +655,39 @@ const definition = {
         }
       }
     },
+    '/admin/elevenlabs/voices': {
+      get: {
+        tags: ['Settings'], summary: 'List available ElevenLabs voices by name and ID', security: [{ bearerAuth: [] }],
+        responses: { '200': { description: 'Voices sorted by name' }, '403': { description: 'Admin access required' },
+          '502': { description: 'Voice list unavailable' }, '503': { description: 'API key missing or rate limit reached' } },
+      },
+    },
+    '/admin/elevenlabs/preview': {
+      post: {
+        tags: ['Settings'], summary: 'Preview a voice without changing settings. Only Hello world is cached.',
+        security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', additionalProperties: false, required: ['voiceId', 'text'], properties: {
+            voiceId: { type: 'string', minLength: 1, maxLength: 200 },
+            text: { type: 'string', minLength: 1, maxLength: 5000, example: 'Hello world' },
+          },
+        } } } },
+        responses: {
+          '200': { description: '24 kHz mono WAV', content: { 'audio/wav': { schema: { type: 'string', format: 'binary' } } },
+            headers: { 'X-Voice-Preview': { schema: { type: 'string', enum: ['generated', 'cached'] } } } },
+          '400': { description: 'Invalid voice or text' }, '403': { description: 'Admin access required' },
+          '409': { description: 'Another server started generating the same sample' },
+          '429': { description: 'Provider rate limit reached' }, '502': { description: 'Provider failed to return usable audio' },
+          '503': { description: 'API key missing or voice list unavailable' },
+        },
+      },
+    },
     '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/audio-plan': {
       get: {
-        tags: ['Text authoring'], summary: 'Preview reusable recordings and missing standalone word audio', security: [{ bearerAuth: [] }],
-        parameters: [{ name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'textId', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { '200': { description: 'Draft version, voice, entries, reuseCount and distinct generateCount' }, '403': { description: 'Admin access required' }, '422': { description: 'Save narration, selections and Armenian translations first' } },
+        tags: ['Text authoring'], summary: 'Preview missing cuts and paid vocabulary recordings', security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'textId', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'useDefaults', in: 'query', description: 'Use the configured rule even for older full-track recordings', schema: { type: 'boolean' } }],
+        responses: { '200': { description: 'Draft version, mode, voiceId, entries, reuseCount, extractCount and generateCount' }, '403': { description: 'Admin access required' }, '422': { description: 'Save narration, selections and Armenian translations first' } },
       },
     },
     '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/audio-jobs': {
@@ -667,7 +695,10 @@ const definition = {
         tags: ['Text authoring'], summary: 'Reuse saved vocabulary audio and generate only missing words', security: [{ bearerAuth: [] }],
         parameters: [{ name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'textId', in: 'path', required: true, schema: { type: 'string' } },
           { name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string', maxLength: 200 } }],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: false, required: ['expectedDraftVersion'], properties: { expectedDraftVersion: { type: 'integer', minimum: 0 } } } } } },
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: false, required: ['expectedDraftVersion'], properties: {
+          expectedDraftVersion: { type: 'integer', minimum: 0 }, expectedMode: { type: 'string', enum: ['cut', 'same_voice', 'selected_voice'] },
+          expectedVoiceId: { type: 'string', description: 'Confirm the planned voice and mode for paid speech' },
+        } } } } },
         responses: { '202': { description: 'Durable job queued or replayed; poll the existing audio-job endpoint' }, '409': { description: 'Stale draft, conflicting key or another active job' }, '503': { description: 'Missing audio needs provider configuration' } },
       },
     },

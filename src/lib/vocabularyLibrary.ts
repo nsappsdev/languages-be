@@ -14,6 +14,18 @@ export async function indexPublishedVocabulary(tx: Prisma.TransactionClient, les
   const texts = Array.isArray(input) ? input : [input];
   const narrations = await tx.textNarration.findMany({ where: { id: { in: texts.map(text => text.narrationId) } } });
   const words = texts.flatMap(text => text.occurrences.filter(o => o.learning).map(word => ({ text, word })));
+  // An edited pronunciation can have a different voice from the narration.
+  // Keep voice IDs private and preserve already indexed recordings on backfill.
+  const editedAssets = words.flatMap(({ word }) => word.learning?.clipSource === 'EDITED' ? [word.learning.clip.id] : []);
+  const voices = new Map<string, string>();
+  if (editedAssets.length) {
+    const edits = await tx.wordClip.findMany({ where: { assetId: { in: editedAssets } }, select: { edit: true, assetId: true } });
+    for (const { edit, assetId } of edits) {
+      const speech = edit as Prisma.JsonObject | null;
+      if (speech?.mode === 'speech' && speech.independent === true && speech.assetId === assetId && typeof speech.voiceId === 'string')
+        voices.set(assetId, speech.voiceId);
+    }
+  }
   // New terms have no row to lock yet. Prisma's empty-update upsert can race
   // on first insert, so serialize by natural key across all lesson texts.
   // Acquire in one global order to avoid reversed-text publication deadlocks.
@@ -37,8 +49,10 @@ export async function indexPublishedVocabulary(tx: Prisma.TransactionClient, les
       create: { termId: term.id, translation, normalizedTranslation }, update: {} });
     const existing = learning.clipSource === 'VOCABULARY' ? await tx.vocabularyRecording.findFirst({ where: { meaningId: meaning.id, assetId: asset.id, voiceId: narration.voiceId } }) : null;
     if (learning.clipSource === 'VOCABULARY' && !existing) throw new Error('Shared vocabulary recording does not match the published meaning and voice');
+    const speechVoice = voices.get(asset.id);
     const recording = existing ?? await tx.vocabularyRecording.upsert({ where: { meaningId_assetId: { meaningId: meaning.id, assetId: asset.id } },
-      create: { meaningId: meaning.id, assetId: asset.id, narrationId: narration.id, voiceId: narration.voiceId, model: narration.model }, update: {} });
+      create: { meaningId: meaning.id, assetId: asset.id, narrationId: narration.id, voiceId: speechVoice ?? narration.voiceId,
+        standalone: !!speechVoice, model: narration.model }, update: {} });
     await tx.vocabularyUsage.upsert({ where: { textReleaseId_occurrenceId: { textReleaseId: text.textReleaseId, occurrenceId: word.id } },
       create: { recordingId: recording.id, lessonId, textReleaseId: text.textReleaseId, occurrenceId: word.id,
         sentence: text.sentences.find(s => s.id === word.sentenceId)?.text ?? '' }, update: {} });

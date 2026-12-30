@@ -1,5 +1,8 @@
 import { diffArrays, diffWordsWithSpace } from 'diff';
 
+export const DEFAULT_LESSON_SPLIT_PUNCTUATION = '.,:;';
+const TITLE = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)\.$/i;
+
 export interface SentenceSpan {
   text: string;
   charStart: number;
@@ -17,7 +20,7 @@ export function splitSentences(text: string, language = 'en', endOffsets?: numbe
     }).Segmenter;
     const segments = [...new Segmenter(language, { granularity: 'sentence' }).segment(text)];
     ends = segments.filter((part, index) => /[\p{L}\p{N}]/u.test(part.segment) && (index === segments.length - 1 ||
-      !/\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)\.$/i.test(part.segment.trimEnd())))
+      !TITLE.test(part.segment.trimEnd())))
       .map(part => part.index + part.segment.length);
     if (ends.length) ends[ends.length - 1] = text.length;
   }
@@ -40,16 +43,46 @@ export function splitSentences(text: string, language = 'en', endOffsets?: numbe
   });
 }
 
+/** Only new text and explicit previews use the current authoring preferences.
+ * Existing recordings retain their saved boundaries. */
+export function automaticSentenceEnds(text: string, language: string, punctuation = DEFAULT_LESSON_SPLIT_PUNCTUATION) {
+  const ends: number[] = [];
+  for (const span of splitSentences(text, language)) {
+    const source = span.text;
+    let start = 0;
+    for (const match of source.matchAll(/([.,:;]+)[”’"')\]}»]*/gu)) {
+      const mark = match[1];
+      const at = match.index!;
+      const end = at + match[0].length;
+      if (end === source.length || ![...mark].some(char => punctuation.includes(char))) continue;
+      // Keep 3.50, 1,000, 12:30, domains and common abbreviations together.
+      if (mark !== ';' && /\d/.test(source[at - 1]) && /\d/.test(source[end])) continue;
+      if (mark === ':' && source.startsWith('//', end)) continue;
+      if (mark === '.' && (TITLE.test(source.slice(Math.max(0, at - 8), at + 1))
+        || /(?:\b[A-Za-z]\.){2,}$/.test(source.slice(Math.max(0, at - 12), at + 1))
+        || (/[\p{L}\p{N}]/u.test(source[at - 1]) && /[\p{L}\p{N}]/u.test(source[end])))) continue;
+      if (!/[\p{L}\p{N}]/u.test(source.slice(start, at))) continue;
+      if (!/[\p{L}\p{N}]/u.test(source.slice(end))) break;
+      ends.push(span.charStart + end);
+      start = end;
+    }
+    ends.push(span.charEnd);
+  }
+  ends[ends.length - 1] = text.length;
+  return ends;
+}
+
 type SourceSpan = Pick<SentenceSpan, 'charStart' | 'charEnd'>;
 
-/** Anchor intact sentences first. Otherwise a new sentence with the same
- * opening can steal the translation and learner status of the original. */
-export function retainedRanges(before: string, after: string, language: string, protectedSpans: SourceSpan[] = []) {
+/** Anchor intact units first. Otherwise a new unit with the same opening
+ * can steal the translation and learner status of the original. */
+export function retainedRanges(before: string, after: string, language: string, protectedSpans: SourceSpan[] = [],
+  units?: { before: SentenceSpan[]; after: SentenceSpan[] }) {
   if (before === after) return [{ start: 0, end: before.length, shift: 0 }];
   const runs: { start: number; end: number; shift: number }[] = [];
   const limit = { maxEditLength: 1000 };
-  const oldSpans = splitSentences(before, language);
-  const newSpans = splitSentences(after, language);
+  const oldSpans = units?.before ?? splitSentences(before, language);
+  const newSpans = units?.after ?? splitSentences(after, language);
   const sentences = diffArrays(oldSpans.map(s => s.text), newSpans.map(s => s.text), limit);
   if (!sentences) return;
 
@@ -112,17 +145,20 @@ export function retainedRanges(before: string, after: string, language: string, 
 
 /** Keep reviewed splits and joins where their surrounding source survived the edit.
  * New and replaced passages still get the ordinary sentence detector. */
-export function revisedSentenceEnds(before: string, after: string, language: string, ends: number[]) {
+export function revisedSentenceEnds(before: string, after: string, language: string, ends: number[], punctuation?: string) {
   const reviewed = splitSentences(before, language, ends);
-  const original = splitSentences(before, language);
+  const automatic = (text: string) => splitSentences(text, language,
+    punctuation ? automaticSentenceEnds(text, language, punctuation) : undefined);
+  const original = automatic(before);
   const oldEnds = new Set(original.map(span => span.charEnd));
   const savedEnds = new Set(reviewed.map(span => span.charEnd));
   const splits = [...savedEnds].filter(end => !oldEnds.has(end));
   const joins = [...oldEnds].filter(end => !savedEnds.has(end));
   if (!splits.length && !joins.length) return;
-  const ranges = retainedRanges(before, after, language);
+  const updated = automatic(after);
+  const ranges = retainedRanges(before, after, language, [], { before: original, after: updated });
   if (!ranges) return;
-  const result = new Set(splitSentences(after, language).map(span => span.charEnd));
+  const result = new Set(updated.map(span => span.charEnd));
   for (const range of ranges) {
     const retained = (end: number) => range.start < end && end <= range.end;
     for (const end of splits.filter(retained)) result.add(end + range.shift);

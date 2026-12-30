@@ -1,8 +1,30 @@
 # Text authoring and publication
 
-One ordered `LessonItem` is one text. `TextContentRevision` is authoritative. The admin creates a lesson with one or more pasted texts, saves the source, reviews sentence breaks and explicitly prepares separate ElevenLabs sentence recordings. Full narration is assembled from those recordings. The admin selects aligned word occurrences, adds contextual Armenian translations, prepares vocabulary audio, and clicks **Publish** (or **Update published lesson**). Vocabulary preparation reuses saved audio and generates missing words separately. Repeated words have independent occurrence identities and translations, with shared recordings. Texts may be added, reordered, or removed; removal archives the item. See **Sentence audio (2026-11-11)** and **Standalone vocabulary audio (2026-10-18)** for the current generation and rollout contract; older dated verification sections describe earlier behavior.
+One ordered `LessonItem` is one text. `TextContentRevision` is authoritative. The admin saves the source, reviews sentence breaks and prepares separate ElevenLabs sentence recordings. The admin selects aligned words and phrases, adds contextual Armenian translations, prepares missing audio and clicks **Publish** or **Update published lesson**. Repeated words have independent selections, translations and audio. Removing a text archives the item.
 
 There is no visible approval stage. `TextRelease` and `LessonPublication` remain immutable internally so existing mobile sessions are isolated from edits. Unchanged texts reuse their release identity on a lesson update, preserving their learner state. Unpublish withdraws all versions of a lesson. Lesson visibility is derived exclusively from `currentPublicationId`.
+
+## Lesson authoring defaults
+
+Apply `20261230150000_lesson_split_punctuation` and `20261230160000_vocabulary_audio_mode` and regenerate Prisma Client before updating the API and worker. Deploy the backend before the admin.
+
+Admins can update the global defaults through `PATCH /api/settings`. New texts use `lessonSplitPunctuation` (default `.,:;`) in addition to natural sentence endings. The workspace returns `automaticSentenceEndOffsets` for an optional preview. Saving settings leaves existing breaks and recordings intact.
+
+| `vocabularyAudioMode` | How the admin prepares missing clips |
+| --- | --- |
+| `cut` (default) | Extract from the sentence or full track using word timestamps. No speech request. |
+| `same_voice` | Request a separate pronunciation of each missing word or phrase using the narrator's voice ID. |
+| `selected_voice` | Request each missing pronunciation using the selected `vocabularyVoiceId`. Sentence narration keeps its own voice. |
+
+Send the selected voice ID and mode together. The admin-only `GET /api/admin/elevenlabs/voices` lists names and IDs from [ElevenLabs](https://elevenlabs.io/docs/api-reference/voices/search). The server key needs voice read access for listing and selecting a voice. Switching to either other method clears the selection.
+
+Admins can audition a voice before saving by sending `{ voiceId, text }` to `POST /api/admin/elevenlabs/preview`. The response is a 24 kHz WAV with `X-Voice-Preview` set to `generated` or `cached`. Use 1–5,000 characters after trimming. The server checks the voice against the configured account and uses the lesson speech model and settings. Previewing leaves all lessons, audio jobs and saved settings untouched.
+
+The first request for `Hello world` per voice uses credits and saves a sample under the private `AUDIO_AUTHORING_STORAGE_ROOT/voice-previews` directory. Replays reuse that file across admins and restarts on the same storage volume. Every other phrase generates a new paid take and is returned without storing it. There are no automatic retries. If the server stops during a default sample request, check the provider history and verify no request is active before clearing an abandoned `.pending` file.
+
+Use `GET .../vocabulary/audio-plan?useDefaults=true` to review the mode, voice and counts. Send `expectedDraftVersion`, `expectedMode` and `expectedVoiceId` from that plan with an `Idempotency-Key` to `POST .../vocabulary/audio-jobs`. A changed mode or voice returns 409. Queued work retains the confirmed voice. For compatibility, older clients omitting both the query flag and mode on full-track lessons keep the legacy library behavior in cut mode.
+
+Each paid occurrence is saved separately. If a request fails, review the reported word and any possible charge before approving a new plan for the remaining clips. Saving settings, preparing narration and publishing never initiate paid word requests. Standalone pronunciations follow unchanged word ranges across sentence retakes. Sentence cuts depend on the source recording.
 
 ## Sentence audio (2026-11-11)
 
@@ -121,12 +143,12 @@ deployment is still pending.
 
 In the vocabulary list, choose **Regenerate** beside the occurrence. Adjust either end of the cut in 0.1 s steps or use the sliders. **Preview cut** plays locally. **Reset to original** restores the automatic boundaries in the editor. The shortest allowed cut is 40 ms or the original duration if shorter.
 
-**ElevenLabs** generates only the pronunciation text using the narration voice. Each new preview can use credits, even if discarded. An import without the original voice ID supports trimming only. The lesson spelling, translation and sentence audio stay unchanged.
+**ElevenLabs** generates only the pronunciation text. Choose the narration voice or, when configured, the selected vocabulary voice. Each new preview can use credits, even if discarded. An import without the original voice ID supports trimming only. The lesson spelling, translation and sentence audio stay unchanged.
 
 **Use this clip** updates the selected draft occurrence. Publishing makes the edit available to learners. The reader uses the edited clip for word practice and keeps the original narration timeline.
 
 - `GET .../vocabulary/:entryId/clip` returns the source asset, sample rate, allowed range and current edit. Coordinates are samples relative to that asset.
-- `POST .../vocabulary/:entryId/clip/previews` accepts `expectedDraftVersion`, `pronunciation` and an `Idempotency-Key` header. Poll the audio job for its preview asset.
+- `POST .../vocabulary/:entryId/clip/previews` accepts `expectedDraftVersion`, `pronunciation`, `voiceId` and an `Idempotency-Key` header. Poll the audio job for its preview asset.
 - `PUT .../vocabulary/:entryId/clip` accepts `expectedDraftVersion` with either `mode: trim` and sample bounds or `mode: speech` and the successful preview job ID. Stale edits are rejected.
 
 ## Configuration
@@ -396,7 +418,7 @@ npm run vocabulary:backfill -- --apply
 
 The first command is a read-only inventory. The second applies idempotent indexing in batches, with one transaction per release. Run against the intended database and its existing `AUDIO_AUTHORING_STORAGE_ROOT`. It reads immutable release snapshots, verifies referenced clip bytes, skips legacy releases without snapshots, and stops on an invalid asset. It creates no files, audio jobs, provider requests, or new publications. After an interruption, correct the reported issue and rerun; completed releases are safe to revisit.
 
-## Standalone vocabulary audio (2026-10-18)
+## Legacy full-track vocabulary audio (2026-10-18)
 
 After selecting words or phrases and saving Armenian translations, use **Check
 vocabulary audio**. The preview lists saved recordings to reuse and distinct

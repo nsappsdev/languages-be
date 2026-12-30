@@ -12,7 +12,7 @@ import type { SentenceRecording } from './sentenceNarration';
 
 type Db = Prisma.TransactionClient;
 type ClipEdit = { sourceAssetId: string; assetId: string } & (
-  { mode: 'speech'; voiceId: string; pronunciation: string; jobId: string } |
+  { mode: 'speech'; voiceId: string; pronunciation: string; jobId: string; independent?: boolean } |
   { mode: 'trim'; startSample: number; endSample: number });
 
 export class ReaderReleaseError extends Error {
@@ -121,7 +121,7 @@ export async function inspectReaderDraft(db: Db, textId: string) {
       const segment = sentenceOnly && range ? recordings.find(s => range.first.charStart >= s.charStart && range.last.charEnd <= s.charEnd) : undefined;
       const source = segment ? assetsById.get(segment.assetId ?? '') : narration?.asset;
       if (edit.assetId !== clip.assetId || (!pending && edit.sourceAssetId !== source?.id)) return false;
-      if (edit.mode === 'speech') return pending || edit.voiceId === narration?.voiceId;
+      if (edit.mode === 'speech') return pending || edit.voiceId === narration?.voiceId || (edit.independent === true && !!edit.voiceId);
       return edit.mode === 'trim' && edit.startSample >= 0 && (pending || edit.endSample <= (source?.frameCount ?? 0))
         && clip.asset.frameCount === edit.endSample - edit.startSample;
     };

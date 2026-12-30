@@ -8,6 +8,7 @@ import { config } from '../config';
 import { lockText } from './authoringTransaction';
 import { inspectReaderDraft } from './readerRelease';
 import { extractMissingClips } from './lessonPublication';
+import { vocabularyAudioSettings } from './vocabularyAudioSettings';
 import { generateSentenceAssets, SentenceFailure } from './sentenceNarration';
 import { persistTextMap } from './textMap';
 import { refreshDraftTimings } from './draftTimingRepair';
@@ -71,7 +72,7 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
           currentNarrationId: narration.id, currentAlignmentId: alignment.id, approvedTextReleaseId: null, draftVersion: { increment: 1 },
         } });
         await completeJob(tx, job.id, { resultId: alignment.id });
-        if (updated.count && state.mapping.status === 'OK') {
+        if (updated.count && state.mapping.status === 'OK' && (await vocabularyAudioSettings(tx)).mode === 'cut') {
           // Finalize derived clips before the admin sees the successful job. Keep
           // paid takes if a local cut fails so Prepare can retry without speech.
           await tx.$executeRaw`SAVEPOINT sentence_clips`;

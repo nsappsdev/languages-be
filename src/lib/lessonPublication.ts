@@ -45,7 +45,7 @@ export async function extractMissingClips(tx: Prisma.TransactionClient, draft: D
       occurrenceId, entryId: entry.id, assetId: asset.id, startSample: cut.startSample, endSample: cut.endSample };
     await tx.wordClip.upsert({ where: { occurrenceId_extractionVersion: { occurrenceId, extractionVersion: 1 } }, create: data, update: { ...data, edit: Prisma.DbNull } });
     await tx.wordOccurrence.update({ where: { id: occurrenceId }, data: { cutStartSample: cut.startSample, cutEndSample: cut.endSample } });
-    if (draft.sentenceOnly) await tx.textVocabularyEntry.update({ where: { id: entry.id }, data: { recordingId: null } });
+    if (entry.recordingId) await tx.textVocabularyEntry.update({ where: { id: entry.id }, data: { recordingId: null } });
   }
 }
 
@@ -55,7 +55,8 @@ async function carryWordStates(tx: Prisma.TransactionClient, publicationId: stri
   // phrase. Neither repeated spellings nor the first word of a phrase identify it.
   const selected = new Map(after.occurrences.filter(o => o.learning).map(o => [o.charStart, o]));
   if (!selected.size) return;
-  const ranges = retainedRanges(before.text, after.text, before.sourceLanguage);
+  const ranges = retainedRanges(before.text, after.text, before.sourceLanguage, [],
+    { before: before.sentences, after: after.sentences });
   if (!ranges) return;
   const ids = new Map<string, string>();
   for (const word of before.occurrences) {

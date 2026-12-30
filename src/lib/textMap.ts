@@ -4,7 +4,7 @@ import { TextAlignmentResult } from './textOccurrenceAlignment';
 import { ReaderReleaseError } from './readerRelease';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
 import type { SentenceRecording } from './sentenceNarration';
-import { sentenceClipBounds } from './wordClipExtraction';
+import { CutBoundary, sentenceClipBounds } from './wordClipExtraction';
 
 /** Text identities exist before speech. Missing timings never hide selectable words. */
 export function mapSourceText(text: string, spans: SentenceSpan[]): TextAlignmentResult {
@@ -25,7 +25,7 @@ export function mapSourceText(text: string, spans: SentenceSpan[]): TextAlignmen
 
 export async function persistTextMap(tx: Prisma.TransactionClient, revision: TextContentRevision,
   mapping: TextAlignmentResult, narrationId: string | null = null,
-  sentenceAudio: SentenceRecording[] = []) {
+  sentenceAudio: SentenceRecording[] = [], fullTrack?: { assetId: string; cuts: CutBoundary[] }) {
   const workspace = await tx.textWorkspace.findUniqueOrThrow({ where: { textId: revision.textId } });
   // A late recording for a superseded revision is history only. Never map
   // the active draft's vocabulary or explanations back into that revision.
@@ -58,8 +58,9 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
       const end = oldWords.get(entry.endOccurrenceId ?? entry.occurrenceId);
       return start && end ? [{ charStart: start.charStart, charEnd: end.charEnd }] : [];
     });
+    const oldSentences = previous.sentences as unknown as SentenceSpan[];
     const ranges = sameRevision ? [] : retainedRanges(previous.contentRevision.text, revision.text, revision.sourceLanguage,
-      [...protectedSpans, ...previous.contentRevision.sentenceExplanations]);
+      [...protectedSpans, ...previous.contentRevision.sentenceExplanations], { before: oldSentences, after: sentences });
     if (!ranges && (previous.entries.length || previous.contentRevision.sentenceExplanations.length))
       throw new ReaderReleaseError(422, 'Too many changes to safely match vocabulary and explanations. Save smaller edits.');
     // Never attach a translation to a different occurrence just because it has the same spelling.
@@ -79,7 +80,6 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
     const words = await tx.wordOccurrence.findMany({ where: { alignmentId: alignment.id } });
     const byStart = new Map(words.map(word => [word.charStart, word]));
     const byEnd = new Map(words.map(word => [word.charEnd, word]));
-    const oldSentences = previous.sentences as unknown as SentenceSpan[];
     const sourceIds = new Set(previous.entries.flatMap(entry => entry.wordClips.map(clip => clip.narrationId)));
     const sources = new Map<string, SentenceRecording[]>();
     if (sourceIds.size) {
@@ -113,6 +113,23 @@ export async function persistTextMap(tx: Prisma.TransactionClient, revision: Tex
       if (!clip || clip.textId !== revision.textId || clip.alignmentId !== previous.id || clip.occurrenceId !== entry.occurrenceId) continue;
       const index = mapping.occurrences[first.ordinal].sentenceIndex;
       const sentence = sentences[index];
+      // A separate pronunciation belongs to the retained word range, even
+      // after changing its surrounding sentence. Only the timeline is rebased.
+      const edit = clip.edit as Prisma.JsonObject | null;
+      if (edit?.mode === 'speech' && edit.independent === true && edit.assetId === clip.assetId) {
+        const audio = sentenceAudio[index];
+        const bounds = fullTrack?.cuts[first.ordinal] && fullTrack.cuts[last.ordinal]
+          ? { startSample: fullTrack.cuts[first.ordinal].startSample, endSample: fullTrack.cuts[last.ordinal].endSample }
+          : audio?.assetId && sentenceClipBounds(audio, mapping.occurrences, first.ordinal, last.ordinal, null);
+        if (bounds) {
+          await tx.wordOccurrence.update({ where: { id: first.id }, data: { cutStartSample: bounds.startSample, cutEndSample: bounds.endSample } });
+        }
+        retainedClips.push({ textId: revision.textId, narrationId: narrationId ?? clip.narrationId,
+          alignmentId: alignment.id, occurrenceId: first.id, entryId: saved.id, assetId: clip.assetId,
+          startSample: bounds ? bounds.startSample : clip.startSample, endSample: bounds ? bounds.endSample : clip.endSample,
+          edit: bounds ? { ...edit, sourceAssetId: fullTrack?.assetId ?? audio.assetId! } : edit });
+        continue;
+      }
       const old = oldSentences.find(s => s.charStart <= start && end <= s.charEnd);
       if (!old || !sentence || old.text !== sentence.text || old.charStart + shift !== sentence.charStart) continue;
       const source = sources.get(clip.narrationId)?.find(s => s.startSample <= clip.startSample && s.endSample >= clip.endSample);
