@@ -4,6 +4,7 @@ import { authenticate, AuthenticatedRequest } from '../middleware/authenticate';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
 import { ensureWorkspace, recoverSentenceEnds, saveContentRevision } from '../lib/textWorkspaces';
+import { restoreVocabulary } from '../lib/restoreVocabulary';
 import { importVocabulary, setSelection, setTranslations } from '../lib/textVocabulary';
 import { Prisma, VocabularyAudioMode } from '@prisma/client';
 import { inspectReaderDraft, ReaderReleaseError } from '../lib/readerRelease';
@@ -426,23 +427,21 @@ router.get(
     if (!alignmentId) {
       return res.status(404).json({ message: 'No alignment available yet for this text' });
     }
-    const alignment = await prisma.textAlignment.findFirst({ where: { id: alignmentId, textId: context.item.id } });
-    if (!alignment) return res.status(404).json({ message: 'Alignment not found for this text' });
-
     const draft = await inspectReaderDraft(prisma, context.item.id);
-    if (alignmentId !== context.workspace.currentAlignmentId) return res.status(409).json({ message: "Text alignment changed. Reload the text." });
-    const [occurrences, entries] = await Promise.all([
-      prisma.wordOccurrence.findMany({ where: { alignmentId }, orderBy: { ordinal: 'asc' } }),
-      prisma.textVocabularyEntry.findMany({ where: { alignmentId }, include: { translations: true, wordClips: true } }),
-    ]);
-    const entryByOccurrence = new Map(entries.map((entry) => [entry.occurrenceId, entry]));
+    const { alignment } = draft;
+    if (alignmentId !== alignment?.id || alignment.textId !== context.item.id) {
+      const previous = await prisma.textAlignment.findFirst({ where: { id: alignmentId, textId: context.item.id }, select: { id: true } });
+      if (!previous) return res.status(404).json({ message: 'Alignment not found for this text' });
+      return res.status(409).json({ message: 'Text alignment changed. Reload the text.' });
+    }
+    const entryByOccurrence = new Map(draft.entries.map((entry) => [entry.occurrenceId, entry]));
 
     return res.json({
       alignmentId,
       draftVersion: draft.workspace.draftVersion,
       status: alignment.status,
       sentences: alignment.sentences,
-      occurrences: occurrences.map((occurrence) => {
+      occurrences: alignment.occurrences.map((occurrence) => {
         const entry = entryByOccurrence.get(occurrence.id);
         return {
           id: occurrence.id,
@@ -468,6 +467,7 @@ router.get(
 );
 
 const selectionSchema = z.object({
+  expectedDraftVersion: z.number().int().positive().optional(),
   alignmentId: z.string().min(1),
   changes: z
     .array(z.object({ occurrenceId: z.string().min(1), endOccurrenceId: z.string().min(1).nullable().optional(), selected: z.boolean() }))
@@ -493,6 +493,7 @@ router.patch(
         textId: context.item.id,
         alignmentId: parsed.data.alignmentId,
         changes: parsed.data.changes,
+        expectedDraftVersion: parsed.data.expectedDraftVersion,
       });
       return res.json({ entries });
     } catch (error) {
@@ -521,16 +522,26 @@ router.post('/admin/lessons/:lessonId/texts/:textId/vocabulary/import', authenti
   return res.json({ entries, importedCount: entries.length });
 }));
 
+router.post('/admin/lessons/:lessonId/texts/:textId/vocabulary/restore', authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const context = await loadTextContext(req.params.lessonId, req.params.textId);
+  if (!context) return res.status(404).json({ message: 'Text not found' });
+  const parsed = z.object({ expectedDraftVersion: z.number().int().positive() }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ message: 'Refresh the draft before restoring vocabulary.' });
+  return res.json(await restoreVocabulary(prisma, context.item.id, parsed.data.expectedDraftVersion));
+}));
+
 const translationsSchema = z.object({
+  expectedDraftVersion: z.number().int().positive().optional(),
   translations: z
     .array(
       z.object({
         languageCode: z.string().min(2).max(10),
-        translation: z.string().min(0).max(2000),
+        translation: z.string().trim().min(1).max(2000),
         usageExample: z.string().max(2000).optional(),
       }),
     )
-    .max(20),
+    .min(1).max(20),
 });
 
 router.patch(
@@ -551,6 +562,7 @@ router.patch(
         entryId: req.params.entryId,
         textId: context.item.id,
         translations: parsed.data.translations,
+        expectedDraftVersion: parsed.data.expectedDraftVersion,
       });
       return res.json({ entry });
     } catch (error) {

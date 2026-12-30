@@ -1,10 +1,26 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { automaticSentenceEnds, retainedRanges, revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
+import { automaticSentenceEnds, retainedRanges, retainedWordMap, revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
 import { assembleSentences, mapSentenceRecordings } from '../sentenceNarration';
 import { buildTextAlignment } from '../textOccurrenceAlignment';
 
 describe('sentence audio boundaries and assembly', () => {
+  it('keeps every selected offset when one edit also splits 335 sentences into 670 units', () => {
+    const before = Array.from({ length: 335 }, (_, i) => 'Word' + i + ', here we go.').join(' ');
+    const after = before.replace('here', 'there');
+    const units = {
+      before: splitSentences(before, 'en', automaticSentenceEnds(before, 'en', '.')),
+      after: splitSentences(after, 'en', automaticSentenceEnds(after, 'en', '.,')),
+    };
+    assert.equal(units.before.length, 335);
+    assert.equal(units.after.length, 670);
+    const matches = retainedWordMap(before, after, 'en', units);
+    for (const word of before.matchAll(/Word\d+/g)) {
+      assert.equal(matches.get(word.index!), word.index! === 0 ? 0 : word.index! + 1);
+    }
+    assert.equal(matches.size, 335 * 4 - 1);
+  });
+
   it('splits at all four authoring marks by default and keeps natural questions and exclamations', () => {
     const text = 'Wait, listen: first; second. then stop! Ready? Go.';
     const parts = (punctuation?: string) => splitSentences(text, 'en', automaticSentenceEnds(text, 'en', punctuation))

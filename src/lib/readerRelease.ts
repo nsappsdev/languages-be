@@ -5,13 +5,14 @@ import { computeTextReadiness } from './textReadiness';
 import { computeContiguousCutBoundaries, sentenceClipBounds } from './wordClipExtraction';
 import { ReaderAsset, ReaderText } from '../types/reader';
 import { assertNonOverlappingRanges, resolveVocabularyRange } from './vocabularyRanges';
-import { normalizeVocabulary } from './vocabularyLibrary';
+import { matchesVocabularyVoice, normalizeVocabulary } from './vocabularyLibrary';
 import { decodeWav } from './pcmWav';
 import { splitSentences } from './sentenceSegmentation';
 import type { SentenceRecording } from './sentenceNarration';
 
 type Db = Prisma.TransactionClient;
 type ClipEdit = { sourceAssetId: string; assetId: string } & (
+  { mode: 'retained' } |
   { mode: 'speech'; voiceId: string; pronunciation: string; jobId: string; independent?: boolean } |
   { mode: 'trim'; startSample: number; endSample: number });
 
@@ -67,7 +68,9 @@ export async function inspectReaderDraft(db: Db, textId: string) {
     });
   }
   const frameCount = sentenceOnly ? recordings.at(-1)?.endSample ?? 0 : narration?.asset?.frameCount ?? 0;
-  const narrationValid = !activeNarration && !workspace.archivedAt && !!revision && revision.textId === textId && !!narration && narration.textId === textId &&
+  // A queued retake blocks publication, but does not invalidate the current
+  // recording or its clips. Keep their lineage available for admin previews.
+  const narrationValid = !workspace.archivedAt && !!revision && revision.textId === textId && !!narration && narration.textId === textId &&
     narration.provider === 'elevenlabs' && narration.contentRevisionId === revision.id && narration.inputTextSha256 === revision.textSha256 &&
     (sentenceOnly ? sentenceAudioValid : validReaderAsset(narration.asset) && narration.asset.kind === 'NARRATION' && narration.asset.textId === textId);
   const lineageValid = narrationValid && !!alignment && alignment.textId === textId &&
@@ -87,11 +90,13 @@ export async function inspectReaderDraft(db: Db, textId: string) {
   const ranges = new Map<string, ReturnType<typeof resolveVocabularyRange>>();
   // A partial sentence job can still have complete timings for individual takes.
   // Publication continues to require the entire verified alignment.
-  const partial = sentenceOnly && alignment?.status === 'NEEDS_REVIEW' && alignment.narrationId === narration?.id;
-  if ((alignmentValid || partial) && alignment) for (const entry of entries) {
+  const preview = !alignmentValid && !!alignment && alignment.textId === textId &&
+    alignment.contentRevisionId === revision?.id && alignment.narrationId === (narration?.id ?? null);
+  if ((alignmentValid || preview) && alignment) for (const entry of entries) {
     try {
       const range = resolveVocabularyRange(alignment.occurrences, entry);
       ranges.set(entry.occurrenceId, range);
+      if (preview && !sentenceOnly) continue;
       const sentence = sentenceOnly ? recordings.find(s => range.first.charStart >= s.charStart && range.last.charEnd <= s.charEnd) : undefined;
       if (sentenceOnly) {
         if (!sentence?.assetId) continue;
@@ -109,18 +114,22 @@ export async function inspectReaderDraft(db: Db, textId: string) {
     const range = ranges.get(entry.occurrenceId);
     const cut = vocabularyCuts.get(entry.occurrenceId);
     const translation = entry.translations.find(t => ['hy', 'am'].includes(t.languageCode))?.translation ?? '';
-    const shared = !sentenceOnly && recording && range && cut && narration && revision && recording.voiceId === narration.voiceId &&
+    // Standalone clips remain playable while the sentence timeline is being
+    // rebuilt. These drafts cannot publish until all timings are verified.
+    const pending = preview && !cut;
+    const shared = recording && range && (cut || pending) && revision &&
+      (!narration || matchesVocabularyVoice(recording, narration.voiceId, entry.originId)) &&
       recording.meaning.term.language === revision.sourceLanguage.trim().toLowerCase() &&
       recording.meaning.term.normalizedText === normalizeVocabulary(revision.text.slice(range.first.charStart, range.last.charEnd)) &&
       recording.meaning.normalizedTranslation === normalizeVocabulary(translation) && recording.asset.kind === 'WORD_CLIP' && validReaderAsset(recording.asset)
-      ? { asset: recording.asset, startSample: cut.startSample, endSample: cut.endSample, shared: true, edit: null } : undefined;
-    const pending = !narration && alignment?.narrationId === null && alignment.contentRevisionId === revision?.id;
+      ? { asset: recording.asset, startSample: cut?.startSample ?? 0, endSample: cut?.endSample ?? recording.asset.frameCount!, shared: true, edit: null } : undefined;
     const validDuration = (clip: typeof entry.wordClips[number]) => {
       const edit = clip.edit as ClipEdit | null;
       if (!edit) return clip.asset.frameCount === clip.endSample - clip.startSample;
       const segment = sentenceOnly && range ? recordings.find(s => range.first.charStart >= s.charStart && range.last.charEnd <= s.charEnd) : undefined;
       const source = segment ? assetsById.get(segment.assetId ?? '') : narration?.asset;
       if (edit.assetId !== clip.assetId || (!pending && edit.sourceAssetId !== source?.id)) return false;
+      if (edit.mode === 'retained') return true;
       if (edit.mode === 'speech') return pending || edit.voiceId === narration?.voiceId || (edit.independent === true && !!edit.voiceId);
       return edit.mode === 'trim' && edit.startSample >= 0 && (pending || edit.endSample <= (source?.frameCount ?? 0))
         && clip.asset.frameCount === edit.endSample - edit.startSample;
@@ -128,7 +137,7 @@ export async function inspectReaderDraft(db: Db, textId: string) {
     const extracted = (pending || sentenceOnly || (!entry.recordingId && narration?.asset)) ? entry.wordClips.find(clip =>
       clip.textId === textId && clip.alignmentId === alignment?.id && clip.occurrenceId === entry.occurrenceId &&
       clip.entryId === entry.id && clip.asset.textId === textId && clip.asset.kind === 'WORD_CLIP' &&
-      (pending || ((alignmentValid || partial) && clip.narrationId === narration?.id && clip.endSample <= frameCount &&
+      (pending || ((alignmentValid || preview) && clip.narrationId === narration?.id && clip.endSample <= frameCount &&
         cut?.startSample === clip.startSample && cut.endSample === clip.endSample)) &&
       clip.startSample >= 0 && clip.endSample > clip.startSample && validDuration(clip) &&
       clip.asset.sampleRate === (pending || sentenceOnly ? 24000 : narration?.asset?.sampleRate) && validReaderAsset(clip.asset)) : undefined;
@@ -136,7 +145,7 @@ export async function inspectReaderDraft(db: Db, textId: string) {
       endSample: extracted.endSample, shared: false, edit: extracted.edit as ClipEdit | null } : undefined)] as const;
   }));
   const readiness = computeTextReadiness({
-    narrationStatus: narrationValid ? 'READY' : 'MISSING',
+    narrationStatus: narrationValid && !activeNarration ? 'READY' : 'MISSING',
     alignmentStatus: alignmentValid ? 'OK' : alignment?.status === 'NEEDS_REVIEW' || boundaries?.status === 'CUT_REVIEW_REQUIRED' ? 'NEEDS_REVIEW' : 'MISSING',
     entries: entries.map(entry => ({ id: entry.id, selected: entry.selected,
       hasNonBlankTranslation: entry.translations.some(t => ['hy', 'am'].includes(t.languageCode) && t.translation.trim()), hasCurrentClip: !!clips.get(entry.id) })),
@@ -145,14 +154,14 @@ export async function inspectReaderDraft(db: Db, textId: string) {
   if (readiness.readyForPublication && revision && narration && alignment) {
     const selected = new Map(entries.filter(e => e.selected).map(e => [e.occurrenceId, e]));
     const phraseMembers = new Set(entries.filter(entry => entry.selected).flatMap(entry => ranges.get(entry.occurrenceId)?.members.slice(1).map(word => word.id) ?? []));
-    const sentences = alignment.sentences as unknown as { id: string; text: string; charStart: number; charEnd: number; startSample?: number; endSample?: number }[];
+    const sentences = alignment.sentences as unknown as { id: string; text: string; charStart: number; charEnd: number; startSample?: number; endSample?: number; take?: number }[];
     snapshot = {
       textId, textReleaseId: '', contentRevisionId: revision.id, narrationId: narration.id, alignmentId: alignment.id,
       text: revision.text, sourceLanguage: revision.sourceLanguage, narration: sentenceOnly
         ? { kind: 'sentences', sampleRate: 24000, frameCount } : assetDto(narration.asset!),
       ...(sentenceOnly || (narration.requestSettings as { generationMode?: string }).generationMode === 'sentences'
         ? { narrationSource: 'SENTENCES' as const } : {}),
-      sentences: sentences.map((sentence, index) => {
+      sentences: sentences.map(({ take, ...sentence }, index) => {
         const words = alignment.occurrences.filter(o => o.sentenceId === sentence.id);
         return { ...sentence, ...(sentenceOnly ? { asset: assetDto(assetsById.get(recordings[index].assetId!)!) } : {}), startSample: sentence.startSample ?? words[0]?.speechStartSample ?? 0,
           endSample: sentence.endSample ?? words[words.length - 1]?.speechEndSample ?? 0 };
@@ -164,6 +173,7 @@ export async function inspectReaderDraft(db: Db, textId: string) {
         return { id: o.id, ordinal: o.ordinal, text: revision.text.slice(o.charStart, last.charEnd), charStart: o.charStart, charEnd: last.charEnd,
           sentenceId: o.sentenceId, startSample: o.speechStartSample!, endSample: last.speechEndSample!,
           learning: entry && clip ? { entryId: entry.id,
+            ...(entry.originId ? { originId: entry.originId } : {}),
             translations: entry.translations.filter(t => t.translation.trim()).map(t => ({
               languageCode: t.languageCode === 'am' ? 'hy' : t.languageCode, translation: t.translation.trim() })),
             clip: assetDto(clip.asset), ...(clip.shared ? { clipSource: 'VOCABULARY' as const } : clip.edit ? { clipSource: 'EDITED' as const } : {}),

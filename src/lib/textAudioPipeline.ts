@@ -10,6 +10,7 @@ import { inspectReaderDraft } from './readerRelease';
 import { extractMissingClips } from './lessonPublication';
 import { vocabularyAudioSettings } from './vocabularyAudioSettings';
 import { generateSentenceAssets, SentenceFailure } from './sentenceNarration';
+import { computeContiguousCutBoundaries } from './wordClipExtraction';
 import { persistTextMap } from './textMap';
 import { refreshDraftTimings } from './draftTimingRepair';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
@@ -163,7 +164,10 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
       frameCount: result.audio.frameCount,
     });
 
-    const alignment = await persistTextMap(tx, contentRevision, mapping, narration.id);
+    const cuts = mapping.status === 'OK' ? computeContiguousCutBoundaries(mapping.occurrences.map(word => ({
+      ordinal: word.ordinal, speechStartSample: word.speechStartSample!, speechEndSample: word.speechEndSample!,
+    })), result.audio.frameCount).cuts : [];
+    const alignment = await persistTextMap(tx, contentRevision, mapping, narration.id, [], { assetId: asset.id, cuts });
 
     // A completed job belongs to its saved revision, even if the admin has edited meanwhile.
     await tx.textWorkspace.updateMany({

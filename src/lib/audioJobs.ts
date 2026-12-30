@@ -205,7 +205,11 @@ export async function requeueJob(prisma: PrismaClient, jobId: string) {
       if (workspace.currentContentRevisionId !== payload.contentRevisionId) throw new JobConflictError('Text has changed. Generate narration for the current text.');
       const active = await tx.audioJob.findFirst({ where: { textId: job.textId, kind: job.kind, status: { in: ['QUEUED', 'RUNNING'] } } });
       if (active) throw new JobConflictError('Narration is already in progress');
-      await tx.textWorkspace.update({ where: { textId: job.textId }, data: { ...(payload.generationMode === 'sentences' ? {} : { currentNarrationId: null, currentAlignmentId: null }), approvedTextReleaseId: null, draftVersion: { increment: 1 } } });
+      // Retain the last successful draft until replacement commits. The queued
+      // job itself blocks publication, including for legacy full recordings.
+      await tx.textWorkspace.update({ where: { textId: job.textId }, data: {
+        approvedTextReleaseId: null, draftVersion: { increment: 1 },
+      } });
     }
     if (job.kind === 'GENERATE_VOCABULARY') {
       const draft = job.requestPayload as { draftVersion: number; alignmentId: string };

@@ -45,6 +45,7 @@ export async function saveContentRevisionInTransaction(tx: Prisma.TransactionCli
   const workspace = await tx.textWorkspace.upsert({ where: { textId: params.textId }, update: {}, create: { textId: params.textId } });
   if (params.expectedDraftVersion !== undefined && workspace.draftVersion !== params.expectedDraftVersion)
     throw new ReaderReleaseError(409, 'This draft changed. Reload before editing the sentence.');
+  params = { ...params, sourceLanguage: params.sourceLanguage.trim().toLowerCase() };
   const textSha256 = crypto.createHash('sha256').update(params.text, 'utf8').digest('hex');
   const latest = workspace.currentContentRevisionId
     ? await tx.textContentRevision.findUnique({ where: { id: workspace.currentContentRevisionId } }) : null;
@@ -89,5 +90,5 @@ export async function saveContentRevision(prisma: PrismaClient, params: SaveCont
   return prisma.$transaction(async tx => {
     await lockText(tx, params.textId);
     return saveContentRevisionInTransaction(tx, params);
-  });
+  }, { timeout: 60000 });
 }

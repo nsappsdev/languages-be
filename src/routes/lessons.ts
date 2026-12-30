@@ -12,7 +12,7 @@ const router = Router();
 const metadata = z.object({ title: z.string().trim().min(2).max(300), description: z.string().max(5000).nullable().optional() });
 const createSchema = metadata.extend({ items: z.array(z.object({ text: lessonTextSchema }).strict()).min(1).max(100) }).strict();
 // Existing text is edited only through content-revisions; this list controls order.
-const updateSchema = metadata.partial().extend({ items: z.array(z.object({ id: z.string().min(1) }).strict()).min(1).max(100).optional() }).strict();
+const updateSchema = metadata.partial().extend({ removedItemId: z.string().min(1).optional(), items: z.array(z.object({ id: z.string().min(1) }).strict()).min(1).max(100).optional() }).strict();
 const itemSelect = { id: true, lessonId: true, order: true, textWorkspace: { select: { currentContentRevisionId: true } } } satisfies Prisma.LessonItemSelect;
 
 async function lessonDto(db: Prisma.TransactionClient, id: string) {
@@ -80,11 +80,14 @@ router.patch('/lessons/:id', authenticate, run(async (req, res) => {
   if (!parsed.success) return res.status(400).json({ message: 'Invalid lesson changes', issues: parsed.error.flatten() });
   const lesson = await prisma.$transaction(async tx => {
     await lockLesson(tx, req.params.id);
-    const { items, ...changes } = parsed.data;
+    const { items, removedItemId, ...changes } = parsed.data;
     await tx.lesson.update({ where: { id: req.params.id }, data: changes });
     if (items) {
       const existing = await tx.lessonItem.findMany({ where: { lessonId: req.params.id }, select: { id: true, order: true, archivedAt: true } });
       const active = existing.filter(i => !i.archivedAt);
+      const omitted = active.filter(old => !items.some(next => next.id === old.id));
+      if (omitted.length !== (removedItemId ? 1 : 0) || omitted[0]?.id !== removedItemId)
+        throw new ReaderReleaseError(409, 'Text list changed. Reload before removing a text.');
       if (new Set(items.map(i => i.id)).size !== items.length || items.some(i => !active.some(e => e.id === i.id)))
         throw new ReaderReleaseError(409, 'Text list changed. Reload the lesson.');
       const floor = Math.min(0, ...existing.map(i => i.order)) - active.length - 1;

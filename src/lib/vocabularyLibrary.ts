@@ -5,6 +5,11 @@ import { ReaderAsset, ReaderText } from '../types/reader';
 type Db = Prisma.TransactionClient | PrismaClient;
 export const normalizeVocabulary = (value: string) => value.normalize('NFC').replace(/[’‘]/g, "'").trim().replace(/\s+/gu, ' ').toLowerCase();
 export const vocabularyUsageKey = (releaseId: string, occurrenceId: string) => `${releaseId}:${occurrenceId}`;
+// A saved standalone pronunciation survives a change of narrator. A new
+// selection must still use the configured voice.
+export function matchesVocabularyVoice(recording: { voiceId: string; standalone: boolean }, voiceId: string, originId?: string | null) {
+  return recording.voiceId === voiceId || (!!originId && recording.standalone);
+}
 const assetDto = (asset: { id: string; sha256: string; mimeType: string; byteLength: number; sampleRate: number | null; frameCount: number | null }): ReaderAsset => ({
   id: asset.id, sha256: asset.sha256, mimeType: asset.mimeType, byteLength: asset.byteLength, sampleRate: asset.sampleRate!, frameCount: asset.frameCount!,
 });
@@ -47,8 +52,11 @@ export async function indexPublishedVocabulary(tx: Prisma.TransactionClient, les
     const normalizedTranslation = normalizeVocabulary(translation);
     const meaning = await tx.vocabularyMeaning.upsert({ where: { termId_normalizedTranslation: { termId: term.id, normalizedTranslation } },
       create: { termId: term.id, translation, normalizedTranslation }, update: {} });
-    const existing = learning.clipSource === 'VOCABULARY' ? await tx.vocabularyRecording.findFirst({ where: { meaningId: meaning.id, assetId: asset.id, voiceId: narration.voiceId } }) : null;
-    if (learning.clipSource === 'VOCABULARY' && !existing) throw new Error('Shared vocabulary recording does not match the published meaning and voice');
+    const existing = learning.clipSource === 'VOCABULARY' ? await tx.vocabularyRecording.findUnique({
+      where: { meaningId_assetId: { meaningId: meaning.id, assetId: asset.id } },
+    }) : null;
+    if (learning.clipSource === 'VOCABULARY' && (!existing || !matchesVocabularyVoice(existing, narration.voiceId, learning.originId)))
+      throw new Error('Shared vocabulary recording does not match the published meaning and voice');
     const speechVoice = voices.get(asset.id);
     const recording = existing ?? await tx.vocabularyRecording.upsert({ where: { meaningId_assetId: { meaningId: meaning.id, assetId: asset.id } },
       create: { meaningId: meaning.id, assetId: asset.id, narrationId: narration.id, voiceId: speechVoice ?? narration.voiceId,

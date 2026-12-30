@@ -72,6 +72,20 @@ export function automaticSentenceEnds(text: string, language: string, punctuatio
   return ends;
 }
 
+// Diffing identical units can pair an edited first copy with an unchanged
+// last copy. Reserve both intact ends before asking the diff about the middle.
+function anchoredDiff(left: string[], right: string[]) {
+  let prefix = 0, suffix = 0;
+  const common = Math.min(left.length, right.length);
+  while (prefix < common && left[prefix] === right[prefix]) prefix++;
+  while (suffix < common - prefix && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) suffix++;
+  const middle = diffArrays(left.slice(prefix, left.length - suffix), right.slice(prefix, right.length - suffix),
+    { maxEditLength: 1000 });
+  if (!middle) return;
+  return [{ count: prefix, added: false, removed: false }, ...middle,
+    { count: suffix, added: false, removed: false }].filter(change => change.count);
+}
+
 type SourceSpan = Pick<SentenceSpan, 'charStart' | 'charEnd'>;
 
 /** Anchor intact units first. Otherwise a new unit with the same opening
@@ -83,8 +97,7 @@ export function retainedRanges(before: string, after: string, language: string, 
   const limit = { maxEditLength: 1000 };
   const oldSpans = units?.before ?? splitSentences(before, language);
   const newSpans = units?.after ?? splitSentences(after, language);
-  const sentences = diffArrays(oldSpans.map(s => s.text), newSpans.map(s => s.text), limit);
-  if (!sentences) return;
+  const sentences = anchoredDiff(oldSpans.map(s => s.text), newSpans.map(s => s.text));
 
   function retain(start: number, end: number, shift: number) {
     const previous = runs[runs.length - 1];
@@ -105,6 +118,9 @@ export function retainedRanges(before: string, after: string, language: string, 
     return true;
   }
 
+  // Changing punctuation settings can change thousands of sentence breaks
+  // even when the actual text differs by only one word.
+  if (!sentences) return compareWords(0, before.length, 0, after.length) ? runs : undefined;
   let oldIndex = 0, newIndex = 0;
   function compareGap(oldEnd: number, newEnd: number) {
     const left = oldSpans[oldIndex - 1]?.charEnd ?? 0;
@@ -140,7 +156,75 @@ export function retainedRanges(before: string, after: string, language: string, 
     }
   }
   if (!compareGap(oldSpans.length, newSpans.length)) return;
-  return runs;
+  // A sequence diff reports a move as deletion + insertion. Recover unique,
+  // intact moved units ahead of any incidental matches in their former gaps.
+  function unique(spans: SentenceSpan[]) {
+    const index = new Map<string, SentenceSpan | null>();
+    for (const span of spans) index.set(span.text, index.has(span.text) ? null : span);
+    return index;
+  }
+  const targets = unique(newSpans);
+  const moved = [];
+  let runIndex = 0;
+  for (const [text, old] of unique(oldSpans)) {
+    const next = targets.get(text);
+    if (!old || !next) continue;
+    const shift = next.charStart - old.charStart;
+    while (runs[runIndex]?.end <= old.charStart) runIndex++;
+    const run = runs[runIndex];
+    if (!run || run.start > old.charStart || old.charEnd > run.end || run.shift !== shift)
+      moved.push({ start: old.charStart, end: old.charEnd, shift });
+  }
+  return moved.concat(runs);
+}
+
+export function vocabularyTokens(text: string) {
+  return [...text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)]
+    .map(match => ({ start: match.index!, end: match.index! + match[0].length,
+      key: match[0].replace(/’/g, "'").toLowerCase() }));
+}
+
+/** One-to-one offsets, never a spelling-only lookup. Match unchanged spans
+ * first, then allow casing, spacing and apostrophe changes within edited gaps. */
+export function retainedWordMap(before: string, after: string, language: string,
+  units: { before: SentenceSpan[]; after: SentenceSpan[] },
+  runs = retainedRanges(before, after, language, [], units)) {
+  const result = new Map<number, number>();
+  const left = vocabularyTokens(before), right = vocabularyTokens(after);
+  const target = new Map(right.map(word => [word.start, word]));
+  const used = new Set<number>();
+  if (runs) for (const run of runs) {
+    // Moved sentences take precedence and can arrive out of document order.
+    let low = 0, high = left.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (left[mid].start < run.start) low = mid + 1;
+      else high = mid;
+    }
+    for (let index = low; index < left.length && left[index].end <= run.end; index++) {
+      const word = left[index];
+      if (result.has(word.start)) continue;
+      const next = target.get(word.start + run.shift);
+      if (next?.key !== word.key || used.has(next.start)) continue;
+      result.set(word.start, next.start);
+      used.add(next.start);
+    }
+  }
+  if (left.length === result.size || right.length === result.size) return result;
+  // Existing pairs serve as unique anchors so a word deleted on one side of
+  // an unchanged sentence cannot migrate into an unrelated insertion.
+  const changes = anchoredDiff(left.map(w => result.has(w.start) ? '#' + result.get(w.start) : w.key),
+    right.map(w => used.has(w.start) ? '#' + w.start : w.key));
+  let i = 0, j = 0;
+  for (const change of changes ?? []) {
+    if (change.added) j += change.count;
+    else if (change.removed) i += change.count;
+    else for (let k = 0; k < change.count; k++) {
+      const a = left[i++], b = right[j++];
+      if (!result.has(a.start) && !used.has(b.start)) result.set(a.start, b.start);
+    }
+  }
+  return result;
 }
 
 /** Keep reviewed splits and joins where their surrounding source survived the edit.

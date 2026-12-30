@@ -682,6 +682,22 @@ const definition = {
         },
       },
     },
+    '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/restore': {
+      post: {
+        tags: ['Text authoring'], summary: 'Restore missing vocabulary from a previous alignment', security: [{ bearerAuth: [] }],
+        parameters: ['lessonId', 'textId'].map(name => ({ name, in: 'path', required: true, schema: { type: 'string' } })),
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', required: ['expectedDraftVersion'], properties: { expectedDraftVersion: { type: 'integer', minimum: 1 } },
+        } } } },
+        responses: {
+          '200': { description: 'Restored matching selections and recordings', content: { 'application/json': { schema: {
+            type: 'object', properties: { restoredCount: { type: 'integer' } },
+          } } } },
+          '409': { description: 'Draft changed or audio job in progress' },
+          '422': { description: 'No recoverable selections' },
+        },
+      },
+    },
     '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/audio-plan': {
       get: {
         tags: ['Text authoring'], summary: 'Preview missing cuts and paid vocabulary recordings', security: [{ bearerAuth: [] }],

@@ -277,6 +277,7 @@ model ReaderFont {
 // ---------------------------------------------------------------------------
 
 model TextWorkspace {
+  removedVocabularyIds    String[]  @default([])
   textId                 String    @id
   item                   LessonItem @relation(fields: [textId], references: [id], onDelete: Cascade)
   draftVersion            Int       @default(1)
@@ -490,6 +491,7 @@ model WordOccurrence {
 }
 
 model TextVocabularyEntry {
+  originId        String?
   id           String        @id @default(cuid())
   textId       String
   workspace    TextWorkspace @relation(fields: [textId], references: [textId], onDelete: Cascade)
