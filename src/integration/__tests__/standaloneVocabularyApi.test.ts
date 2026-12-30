@@ -55,6 +55,56 @@ describe('legacy standalone vocabulary audio and bulk learner selection', () => 
   }
   async function manifest(lessonId: string) { return (await api(`/learner/lessons/${lessonId}/manifest`, 'GET', undefined, learnerToken)).body as { publicationId: string; manifest: ReaderManifest }; }
 
+  it('cuts each phrase locally on a full-track lesson when the admin requests the cut default', async () => {
+    const f = await fixture();
+    const before = dispatched.length;
+    const plan = (await api(f.path + '/vocabulary/audio-plan?useDefaults=true')).body;
+    assert.equal(plan.mode, 'cut');
+    assert.equal(plan.generateCount, 0);
+    assert.equal(plan.extractCount, 2);
+    const queued = await api(f.path + '/vocabulary/audio-jobs', 'POST', {
+      expectedDraftVersion: plan.draftVersion, expectedMode: plan.mode, expectedVoiceId: plan.voiceId,
+    }, adminToken, { 'Idempotency-Key': crypto.randomUUID() });
+    assert.equal(queued.status, 202);
+    const job = await run(queued.body.job.id);
+    assert.equal(job.status, 'SUCCEEDED', job.errorMessage ?? undefined);
+    assert.equal(job.reservedCharacters, 0);
+    assert.equal(await prisma.wordClip.count({ where: { textId: f.textId } }), 2);
+    assert.equal((await f.publish()).status, 201);
+    assert.equal(dispatched.length, before);
+  });
+
+  it('keeps independent phrase recordings when a full-track timing repair moves the original cut', async t => {
+    const f = await fixture();
+    const plan = async () => (await api(f.path + '/vocabulary/audio-plan?useDefaults=true')).body;
+    const original = await plan();
+    // Simulate an older alignment that starts the first phrase slightly late.
+    await prisma.wordOccurrence.updateMany({ where: { alignmentId: original.alignmentId, ordinal: 1 },
+      data: { speechStartSample: { increment: 240 } } });
+    t.after(async () => { await api('/settings', 'PATCH', { vocabularyAudioMode: 'cut' }); });
+    assert.equal((await api('/settings', 'PATCH', { vocabularyAudioMode: 'same_voice' })).status, 200);
+    const paid = await plan();
+    const queued = await api(f.path + '/vocabulary/audio-jobs', 'POST', {
+      expectedDraftVersion: paid.draftVersion, expectedMode: paid.mode, expectedVoiceId: paid.voiceId,
+    }, adminToken, { 'Idempotency-Key': crypto.randomUUID() });
+    assert.equal(queued.status, 202);
+    assert.equal((await run(queued.body.job.id)).status, 'SUCCEEDED');
+    const clips = (alignmentId: string) => prisma.wordClip.findMany({ where: { alignmentId }, orderBy: { startSample: 'asc' } });
+    const before = await clips(paid.alignmentId);
+    assert.equal(before.length, 2);
+    const requests = dispatched.length;
+    assert.equal((await api('/settings', 'PATCH', { vocabularyAudioMode: 'cut' })).status, 200);
+    await prisma.textAlignment.update({ where: { id: paid.alignmentId }, data: { algorithmVersion: 1 } });
+    await prisma.textWorkspace.update({ where: { textId: f.textId }, data: { timingValidationKey: null } });
+    const repaired = await plan();
+    assert.notEqual(repaired.alignmentId, paid.alignmentId);
+    const after = await clips(repaired.alignmentId);
+    assert.deepEqual(after.map(c => c.assetId), before.map(c => c.assetId));
+    assert.equal(after[0].startSample, before[0].startSample - 120);
+    assert.equal((await f.publish()).status, 201);
+    assert.equal(dispatched.length, requests);
+  });
+
   it('requires explicit preparation, generates each repeated phrase once, and saves independent private audio before publication', async () => {
     const f = await fixture();
     assert.equal((await f.publish()).status, 422);

@@ -1,8 +1,30 @@
 # Text authoring and publication
 
-One ordered `LessonItem` is one text. `TextContentRevision` is authoritative. The admin creates a lesson with one or more pasted texts, saves the source, reviews sentence breaks and explicitly prepares separate ElevenLabs sentence recordings. Full narration is assembled from those recordings. The admin selects aligned word occurrences, adds contextual Armenian translations, prepares vocabulary audio, and clicks **Publish** (or **Update published lesson**). Vocabulary preparation reuses saved audio and generates missing words separately. Repeated words have independent occurrence identities and translations, with shared recordings. Texts may be added, reordered, or removed; removal archives the item. See **Sentence audio (2026-11-11)** and **Standalone vocabulary audio (2026-10-18)** for the current generation and rollout contract; older dated verification sections describe earlier behavior.
+One ordered `LessonItem` is one text. `TextContentRevision` is authoritative. The admin saves the source, reviews sentence breaks and prepares separate ElevenLabs sentence recordings. The admin selects aligned words and phrases, adds contextual Armenian translations, prepares missing audio and clicks **Publish** or **Update published lesson**. Repeated words have independent selections, translations and audio. Removing a text archives the item.
 
 There is no visible approval stage. `TextRelease` and `LessonPublication` remain immutable internally so existing mobile sessions are isolated from edits. Unchanged texts reuse their release identity on a lesson update, preserving their learner state. Unpublish withdraws all versions of a lesson. Lesson visibility is derived exclusively from `currentPublicationId`.
+
+## Lesson authoring defaults
+
+Apply `20261230150000_lesson_split_punctuation` and `20261230160000_vocabulary_audio_mode` and `20261230233000_preserve_vocabulary`, then regenerate Prisma Client before updating the API and worker. Deploy the backend before the admin.
+
+Admins can update the global defaults through `PATCH /api/settings`. New texts use `lessonSplitPunctuation` (default `.,:;`) in addition to natural sentence endings. The workspace returns `automaticSentenceEndOffsets` for an optional preview. Saving settings leaves existing breaks and recordings intact.
+
+| `vocabularyAudioMode` | How the admin prepares missing clips |
+| --- | --- |
+| `cut` (default) | Extract from the sentence or full track using word timestamps. No speech request. |
+| `same_voice` | Request a separate pronunciation of each missing word or phrase using the narrator's voice ID. |
+| `selected_voice` | Request each missing pronunciation using the selected `vocabularyVoiceId`. Sentence narration keeps its own voice. |
+
+Send the selected voice ID and mode together. The admin-only `GET /api/admin/elevenlabs/voices` lists names and IDs from [ElevenLabs](https://elevenlabs.io/docs/api-reference/voices/search). The server key needs voice read access for listing and selecting a voice. Switching to either other method clears the selection.
+
+Admins can audition a voice before saving by sending `{ voiceId, text }` to `POST /api/admin/elevenlabs/preview`. The response is a 24 kHz WAV with `X-Voice-Preview` set to `generated` or `cached`. Use 1–5,000 characters after trimming. The server checks the voice against the configured account and uses the lesson speech model and settings. Previewing leaves all lessons, audio jobs and saved settings untouched.
+
+The first request for `Hello world` per voice uses credits and saves a sample under the private `AUDIO_AUTHORING_STORAGE_ROOT/voice-previews` directory. Replays reuse that file across admins and restarts on the same storage volume. Every other phrase generates a new paid take and is returned without storing it. There are no automatic retries. If the server stops during a default sample request, check the provider history and verify no request is active before clearing an abandoned `.pending` file.
+
+Use `GET .../vocabulary/audio-plan?useDefaults=true` to review the mode, voice and counts. Send `expectedDraftVersion`, `expectedMode` and `expectedVoiceId` from that plan with an `Idempotency-Key` to `POST .../vocabulary/audio-jobs`. A changed mode or voice returns 409. Queued work retains the confirmed voice. For compatibility, older clients omitting both the query flag and mode on full-track lessons keep the legacy library behavior in cut mode.
+
+Each paid occurrence is saved separately. If a request fails, review the reported word and any possible charge before approving a new plan for the remaining clips. Saving settings, preparing narration and publishing never initiate paid word requests. Saved cuts, manual trims and standalone pronunciations follow retained words across sentence retakes.
 
 ## Sentence audio (2026-11-11)
 
@@ -121,12 +143,12 @@ deployment is still pending.
 
 In the vocabulary list, choose **Regenerate** beside the occurrence. Adjust either end of the cut in 0.1 s steps or use the sliders. **Preview cut** plays locally. **Reset to original** restores the automatic boundaries in the editor. The shortest allowed cut is 40 ms or the original duration if shorter.
 
-**ElevenLabs** generates only the pronunciation text using the narration voice. Each new preview can use credits, even if discarded. An import without the original voice ID supports trimming only. The lesson spelling, translation and sentence audio stay unchanged.
+**ElevenLabs** generates only the pronunciation text. Choose the narration voice or, when configured, the selected vocabulary voice. Each new preview can use credits, even if discarded. An import without the original voice ID supports trimming only. The lesson spelling, translation and sentence audio stay unchanged.
 
 **Use this clip** updates the selected draft occurrence. Publishing makes the edit available to learners. The reader uses the edited clip for word practice and keeps the original narration timeline.
 
 - `GET .../vocabulary/:entryId/clip` returns the source asset, sample rate, allowed range and current edit. Coordinates are samples relative to that asset.
-- `POST .../vocabulary/:entryId/clip/previews` accepts `expectedDraftVersion`, `pronunciation` and an `Idempotency-Key` header. Poll the audio job for its preview asset.
+- `POST .../vocabulary/:entryId/clip/previews` accepts `expectedDraftVersion`, `pronunciation`, `voiceId` and an `Idempotency-Key` header. Poll the audio job for its preview asset.
 - `PUT .../vocabulary/:entryId/clip` accepts `expectedDraftVersion` with either `mode: trim` and sample bounds or `mode: speech` and the successful preview job ID. Stale edits are rejected.
 
 ## Configuration
@@ -146,16 +168,17 @@ The browser receives authenticated audio blobs, never provider credentials. Ther
 All paths below are under `/api`. Authoring endpoints require an admin bearer token.
 
 - `POST /lessons`: `{ title, description?, items: [{ text }, ...] }`. Creates lesson, stable item identities, workspaces and initial revisions in one transaction. Array order is text order. No audio job is created.
-- `PATCH /lessons/:id`: `{ title?, description?, items?: [{ id }, ...] }`. An optional list reorders retained active items and archives omitted ones. It does not edit text. Unknown, foreign or duplicate IDs are rejected. At least one item must remain.
+- `PATCH /lessons/:id`: `{ title?, description?, items?: [{ id }, ...], removedItemId? }`. Reordering must retain all active items. To archive one text, omit it and send its ID as `removedItemId`. It does not edit text. Unknown, foreign or duplicate IDs are rejected. At least one item must remain.
 - `POST /lessons/:lessonId/items`: `{ text }`. Appends a persisted item and revision in one transaction.
 - `GET /admin/lessons/:lessonId/texts/:textId`: saved revision, current narration/alignment, sentence recordings, reviewed/default sentence boundaries and active/latest narration jobs.
-- `POST .../texts/:textId/content-revisions` accepts `{ text, sourceLanguage?, expectedDraftVersion?, sentenceEndOffsets? }`. Inline edits send the updated source and reviewed breaks together. A stale draft returns 409. Byte-identical saves are no-ops. The new alignment carries forward vocabulary whose source ranges survive unchanged and explanations for intact sentences. Saving never requests speech.
-- Word and phrase clips follow their exact sentence recording. While a text edit awaits audio, intact sentences retain their clips for preview. When recordings are applied, the backend verifies the sentence asset ID and the cut within that recording, then shifts the cut to the new timeline. Only changed takes, changed ranges, missing files or invalid cuts need extraction. Publication still requires a complete, verified timeline.
+- `POST .../texts/:textId/content-revisions` accepts `{ text, sourceLanguage?, expectedDraftVersion?, sentenceEndOffsets? }`. Inline edits send the updated source and reviewed breaks together. A stale draft returns 409. Byte-identical saves are no-ops. The new alignment carries forward vocabulary whose word or phrase still matches and explanations for intact sentences. Saving never requests speech.
+- Saving an edit that would lose a selected word or change part of a phrase returns 422 and rolls back the edit. Remove that selection explicitly before changing its text. Sentence splits, joins and retakes retain matching translations and audio assets, including cuts and manual trims. The narration timeline can change independently. Publication still requires valid timing and audio and rejects missing published selections without a recorded removal.
+- `POST .../texts/:textId/vocabulary/restore` accepts `{ expectedDraftVersion }` and returns `{ restoredCount }`. For older drafts with missing vocabulary, this copies matching selections, translations and saved recordings from the latest earlier alignment with more selections. It skips occupied ranges and recorded removals. Check the results before publishing. A stale draft or active job returns 409. No recoverable matches returns 422.
 - `POST .../texts/:textId/narration-jobs`: `{ contentRevisionId, voiceProfileId?, sentenceEndOffsets?, regenerateSentenceIndex?, expectedDraftVersion? }` with `Idempotency-Key`. Explicitly queues sentence generation and assembled narration, invalidating the current draft audio until completion. Reviewed offsets refer to the full saved source; the regeneration index is zero-based. Same key/payload returns the same job. One active narration job per text. Same-revision vocabulary associations are restored against the new successful alignment.
 - `GET /admin/audio-jobs/:jobId`: durable narration progress/error.
 - `GET .../texts/:textId/occurrences`: current aligned sentences and occurrences, translations and verified current clips.
-- `PATCH .../texts/:textId/selection`: `{ alignmentId, changes: [{ occurrenceId, selected }] }`.
-- `PATCH .../texts/:textId/vocabulary/:entryId`: `{ translations: [{ languageCode: "hy", translation }] }`. Historical `am` input is normalized to `hy`. Every selected occurrence requires a nonblank Armenian translation; other languages alone do not satisfy readiness.
+- `PATCH .../texts/:textId/selection`: `{ alignmentId, expectedDraftVersion?, changes: [{ occurrenceId, selected }] }`.
+- `PATCH .../texts/:textId/vocabulary/:entryId`: `{ expectedDraftVersion?, translations: [{ languageCode: "hy", translation }] }`. Historical `am` input is normalized to `hy`. Every selected occurrence requires a nonblank Armenian translation; other languages alone do not satisfy readiness.
 - `GET .../texts/:textId/readiness`: both `canPublish` and `readyForPublication` require all selected words to have translations and valid saved audio. Zero selected learning words is allowed.
 - `POST /admin/lessons/:lessonId/publish`: no body, or `{}`. Client-supplied release IDs are rejected.
 - `POST /admin/lessons/:lessonId/unpublish`: no body, or `{}`.
@@ -367,7 +390,7 @@ The obsolete OpenAI translation endpoint was part of the removed legacy vocabula
 
 `TextVocabularyEntry.endOccurrenceId` is nullable: null retains the existing single-word behavior; a non-null value includes every aligned occurrence from `occurrenceId` through that endpoint. Both endpoints must belong to the current alignment and the same sentence, in forward order. Selected ranges cannot overlap. Source alignment words and prior published manifests remain intact. The additive migration is `20261017090000_vocabulary_phrase_ranges`.
 
-`PATCH .../selection` accepts an optional `endOccurrenceId` on each selection change. Deselecting preserves the stored range and translation. Selecting a different range clears its previous translations so the meaning of one word is never silently assigned to a different phrase.
+`PATCH .../selection` accepts an optional `endOccurrenceId` on each selection change. Deselecting preserves the stored range and translation. Selecting a different range requires explicit deselection first and clears the prior translations so the meaning of one word is never silently assigned to a different phrase.
 
 `POST /admin/lessons/:lessonId/texts/:textId/vocabulary/import` accepts `{ alignmentId, expectedDraftVersion, entries: [{ occurrenceId, endOccurrenceId?, translation }] }`. The occurrences response now includes `draftVersion` for the preview's concurrency check and each entry's `endOccurrenceId`. Import accepts 1–500 entries with nonblank Armenian translations, takes the lesson lock, validates the entire batch, then saves all selections and `hy` translations in one transaction. Stale previews return 409; invalid ranges return 422; overlapping ranges return 409. Other languages are preserved for unchanged ranges. Auth, text ownership, archival, and current narration/alignment checks apply exactly as in manual authoring.
 
@@ -396,7 +419,7 @@ npm run vocabulary:backfill -- --apply
 
 The first command is a read-only inventory. The second applies idempotent indexing in batches, with one transaction per release. Run against the intended database and its existing `AUDIO_AUTHORING_STORAGE_ROOT`. It reads immutable release snapshots, verifies referenced clip bytes, skips legacy releases without snapshots, and stops on an invalid asset. It creates no files, audio jobs, provider requests, or new publications. After an interruption, correct the reported issue and rerun; completed releases are safe to revisit.
 
-## Standalone vocabulary audio (2026-10-18)
+## Legacy full-track vocabulary audio (2026-10-18)
 
 After selecting words or phrases and saving Armenian translations, use **Check
 vocabulary audio**. The preview lists saved recordings to reuse and distinct

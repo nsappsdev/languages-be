@@ -8,13 +8,13 @@ import { computeRequestHash, failExpiredVocabularyJobs } from '../../lib/audioJo
 import { readAudioAssetRange } from '../../lib/audioAssetStorage';
 import * as wordClipExtraction from '../../lib/wordClipExtraction';
 import { decodeWav } from '../../lib/pcmWav';
-import { runGenerateVocabularyJob } from '../../lib/standaloneVocabulary';
+import { runGenerateVocabularyJob, type VocabularyAudioPayload } from '../../lib/standaloneVocabulary';
 
 describe('sentence generation through authoring API', () => {
   let server: TestServer;
   let token: string;
   let restore: () => void;
-  let calls: { text: string; previous_text?: string; next_text?: string }[] = [];
+  let calls: { text: string; voiceId: string; previous_text?: string; next_text?: string }[] = [];
   let failText = '';
   let uncertain = false;
   let misaligned = '';
@@ -22,6 +22,7 @@ describe('sentence generation through authoring API', () => {
   let repairRequests = 0;
   let repairFailure = false;
   let budgetUsed = 100;
+  const alternate = 'AlternateVoice000001';
   before(async () => {
     config.elevenLabs.apiKey = 'synthetic-test';
     config.elevenLabs.defaultVoiceId = 'synthetic-test';
@@ -30,6 +31,8 @@ describe('sentence generation through authoring API', () => {
     restore = installFakeElevenLabsFetch();
     const synthetic = global.fetch;
     global.fetch = async (url, init) => {
+      if (String(url).startsWith('https://api.elevenlabs.io/v2/voices?'))
+        return Response.json({ voices: [{ voice_id: alternate, name: 'Alternate' }], has_more: false });
       if (String(url).endsWith('/user/subscription')) return new Response(JSON.stringify({ character_count: budgetUsed, character_limit: 1000000 }), { status: 200 });
       if (String(url).endsWith('/forced-alignment')) {
         repairRequests++;
@@ -38,7 +41,7 @@ describe('sentence generation through authoring API', () => {
       }
       if (String(url).includes('/text-to-speech/')) {
         const body = JSON.parse(String(init?.body));
-        calls.push(body);
+        calls.push({ ...body, voiceId: new URL(String(url)).pathname.split('/')[3] });
         if (body.text === failText) {
           failText = '';
           if (uncertain) throw new Error('Connection lost after dispatch');
@@ -76,6 +79,52 @@ describe('sentence generation through authoring API', () => {
     await runGenerateNarrationJob(prisma, job);
     return prisma.audioJob.findUniqueOrThrow({ where: { id } });
   }
+
+  it('uses the punctuation setting for new texts and only previews changes for existing drafts', async () => {
+    const initial = (await api('/settings')).body.settings.lessonSplitPunctuation;
+    const patch = (lessonSplitPunctuation: string) => api('/settings', 'PATCH', { lessonSplitPunctuation });
+    const text = 'First, listen: wait; go. Done.';
+    const periods = [text.indexOf('.') + 1, text.length];
+    const subset = [text.indexOf(':') + 1, text.indexOf(';') + 1, ...periods];
+    calls = [];
+    try {
+      assert.equal(initial, '.,:;');
+      assert.equal((await patch('.')).status, 200);
+      for (const invalid of ['', ',:;', '.!', '.,,']) assert.equal((await patch(invalid)).status, 400);
+      assert.equal((await api('/settings')).body.settings.lessonSplitPunctuation, '.');
+      const existing = await create(text);
+      assert.deepEqual(existing.workspace.sentenceEndOffsets, periods);
+      const saved = () => prisma.textWorkspace.findUniqueOrThrow({ where: { textId: existing.workspace.id } });
+      const before = await saved();
+      assert.deepEqual(before.sentenceEndOffsets, periods);
+
+      const changed = await patch('.:;');
+      assert.equal(changed.status, 200);
+      assert.equal(changed.body.settings.lessonSplitPunctuation, '.:;');
+      const preview = (await api(existing.base)).body.text;
+      assert.deepEqual(preview.automaticSentenceEndOffsets, subset);
+      assert.deepEqual(preview.sentenceEndOffsets, periods);
+      assert.deepEqual(preview.sentences, existing.workspace.sentences);
+      assert.deepEqual(await saved(), before);
+
+      const { base, workspace } = await create(text);
+      assert.deepEqual(workspace.sentenceEndOffsets, subset);
+      assert.deepEqual(workspace.automaticSentenceEndOffsets, subset);
+      const joined = await api(base + '/sentences', 'PUT', { contentRevisionId: workspace.contentRevision.id,
+        expectedDraftVersion: workspace.draftVersion, sentenceEndOffsets: periods });
+      assert.equal(joined.status, 200);
+      const prefix = 'Start: here. ';
+      assert.equal((await api(base + '/content-revisions', 'POST', { text: prefix + text })).status, 201);
+      const edited = (await api(base)).body.text;
+      const newEnds = [prefix.indexOf(':') + 1, prefix.indexOf('.') + 1];
+      assert.deepEqual(edited.sentenceEndOffsets, [...newEnds, ...periods.map(end => end + prefix.length)]);
+      assert.deepEqual(edited.automaticSentenceEndOffsets, [...newEnds, ...subset.map(end => end + prefix.length)]);
+      assert.equal(await prisma.audioJob.count({ where: { textId: { in: [existing.workspace.id, workspace.id] } } }), 0);
+      assert.equal(calls.length, 0);
+    } finally {
+      assert.equal((await patch(initial)).status, 200);
+    }
+  });
 
   it('selects and imports before audio, generates one sentence first, and preserves translations through a saved split', async () => {
     calls = [];
@@ -414,6 +463,29 @@ describe('sentence generation through authoring API', () => {
     assert.equal(calls.length, 0);
   });
 
+  it('keeps a translation and explanation on the intact unit after inserting the same opening words', async () => {
+    const text = 'The bank approves loans, and we pay.';
+    const prefix = 'The bank of the river is wet, ';
+    const { base } = await create(text);
+    const original = (await api(base + '/occurrences')).body;
+    assert.equal((await api(base + '/vocabulary/import', 'POST', {
+      alignmentId: original.alignmentId, expectedDraftVersion: original.draftVersion,
+      entries: [{ occurrenceId: original.occurrences[1].id, translation: 'բանկ' }],
+    })).status, 200);
+    const saved = (await api(base)).body.text;
+    assert.equal((await api(base + '/sentences/sentence-0/explanation', 'PUT', {
+      contentRevisionId: saved.contentRevision.id, expectedDraftVersion: saved.draftVersion,
+      sentenceId: 'sentence-0', explanation: 'Financial institution', showToLearners: true,
+    })).status, 200);
+    assert.equal((await api(base + '/content-revisions', 'POST', { text: prefix + text })).status, 201);
+    const updated = (await api(base)).body.text;
+    assert.equal(updated.sentenceExplanations[0].charStart, prefix.length);
+    assert.equal(updated.sentenceExplanations[0].explanation, 'Financial institution');
+    const words = (await api(base + '/occurrences')).body.occurrences;
+    assert.equal(words[1].selected, false);
+    assert.equal(words[8].translations[0].translation, 'բանկ');
+  });
+
   it('retains a phrase and explanation between two large replacements and rejects an unsafe remap', async () => {
     const passage = (word: string) => word.repeat(260).trim() + '.';
     const source = (word: string) => [passage(word), 'We look up.', passage(word)].join(' ');
@@ -487,9 +559,13 @@ describe('sentence generation through authoring API', () => {
     await prisma.textWorkspace.update({ where: { textId: revision.textId }, data: { sentenceEndOffsets: Prisma.DbNull } });
     const draft = (await api(base)).body.text;
     assert.deepEqual(draft.sentences.map((s: { assetId: string | null }) => !!s.assetId), [false, true, true, true]);
+    const secondEdit = await api(base + '/content-revisions', 'POST', { text: 'Updated start. One, two. End.' });
+    assert.equal(secondEdit.status, 201);
+    const recovered = (await api(base)).body.text;
+    assert.deepEqual(recovered.sentenceEndOffsets, [14, 19, 24, 29]);
     calls = [];
-    await run({ contentRevisionId: revision.id, sentenceEndOffsets: draft.sentenceEndOffsets, voiceProfileId: 'another-voice' });
-    assert.deepEqual(calls.map(call => call.text), ['New start.', 'One,', 'two.', 'End.']);
+    await run({ contentRevisionId: secondEdit.body.revision.id, sentenceEndOffsets: recovered.sentenceEndOffsets, voiceProfileId: 'another-voice' });
+    assert.deepEqual(calls.map(call => call.text), ['Updated start.', 'One,', 'two.', 'End.']);
   });
 
   it('generates every sentence separately, publishes only sentence assets, and regenerates only the chosen sentence', async () => {
@@ -544,7 +620,7 @@ describe('sentence generation through authoring API', () => {
     assert.equal((await api(base + '/occurrences')).body.occurrences[2].translations[0].translation, 'ճնշված');
     const words = (await api(base + '/occurrences')).body.occurrences;
     assert.equal(words[2].clipAssetId, originalWords[2].clipAssetId);
-    assert.ok(words[4].clipAssetId && words[4].clipAssetId !== originalWords[4].clipAssetId);
+    assert.equal(words[4].clipAssetId, originalWords[4].clipAssetId, 'retaking a sentence preserves saved vocabulary audio');
     assert.equal(words[8].clipAssetId, originalWords[8].clipAssetId);
     assert.equal((await api(base + '/readiness')).body.readiness.readyForPublication, true);
     const refreshedPlan = (await api(base + '/vocabulary/audio-plan')).body;
@@ -610,6 +686,193 @@ describe('sentence generation through authoring API', () => {
     for (const clip of clips) assert.ok(readAudioAssetRange(clip.asset.storageKey, 0, clip.asset.byteLength));
   });
 
+  describe('word and phrase audio defaults', () => {
+    const narrator = 'NarrationVoice000001';
+    const setMode = (vocabularyAudioMode: string) => api('/settings', 'PATCH', { vocabularyAudioMode });
+    async function selectVoice() {
+      const saved = await api('/settings', 'PATCH', { vocabularyAudioMode: 'selected_voice', vocabularyVoiceId: alternate });
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(saved.body.settings.vocabularyVoiceId, alternate);
+    }
+    async function run(id: string, status = 'SUCCEEDED') {
+      const job = await prisma.audioJob.update({ where: { id }, data: { status: 'RUNNING' } });
+      await runGenerateVocabularyJob(prisma, job);
+      const result = await prisma.audioJob.findUniqueOrThrow({ where: { id } });
+      assert.equal(result.status, status, result.errorMessage ?? '');
+      return result;
+    }
+    const dispatched = () => calls.map(({ text, voiceId }) => [text, voiceId]);
+
+    it('defaults to cuts and requires a voice only for selected-voice generation', async t => {
+      const settings = (await api('/settings')).body.settings;
+      assert.equal(settings.vocabularyAudioMode, 'cut');
+      assert.equal(settings.vocabularyVoiceId, null);
+      t.after(async () => { await setMode('cut'); });
+      assert.equal((await setMode('other')).status, 400);
+      assert.equal((await setMode('selected_voice')).status, 400);
+      await selectVoice();
+      const changed = await setMode('same_voice');
+      assert.equal(changed.status, 200);
+      assert.equal(changed.body.settings.vocabularyAudioMode, 'same_voice');
+      assert.equal((await api('/settings')).body.settings.vocabularyVoiceId, null);
+    });
+
+    it('waits for explicit approval before generating each occurrence in the actual narration voice', async t => {
+      t.after(async () => { await setMode('cut'); });
+      assert.equal((await setMode('same_voice')).status, 200);
+      calls = [];
+      const text = 'We look up and look up again.';
+      const { base, workspace, lesson } = await create(text);
+      const source = (await api(base + '/occurrences')).body;
+      const imported = await api(base + '/vocabulary/import', 'POST', { alignmentId: source.alignmentId, expectedDraftVersion: source.draftVersion,
+        entries: [1, 4].map(i => ({ occurrenceId: source.occurrences[i].id, endOccurrenceId: source.occurrences[i + 1].id, translation: 'վեր նայել' })) });
+      assert.equal(imported.status, 200);
+      const narration = await api(base + '/narration-jobs', 'POST', { contentRevisionId: workspace.contentRevision.id, voiceProfileId: narrator });
+      assert.equal((await execute(narration.body.job.id)).status, 'SUCCEEDED');
+      const plan = (await api(base + '/vocabulary/audio-plan')).body;
+      assert.equal(plan.mode, 'same_voice');
+      assert.equal(plan.voiceId, narrator);
+      assert.equal(plan.generateCount, 2);
+      assert.equal(plan.extractCount, 0);
+      assert.equal((await api(`/admin/lessons/${lesson.id}/publish`, 'POST', {})).status, 422);
+      const path = base + '/vocabulary/audio-jobs';
+      const approval = { expectedDraftVersion: plan.draftVersion, expectedMode: plan.mode, expectedVoiceId: plan.voiceId };
+      assert.equal((await api(path, 'POST', { expectedDraftVersion: plan.draftVersion })).status, 409);
+      const providerKey = config.elevenLabs.apiKey;
+      config.elevenLabs.apiKey = '';
+      try { assert.equal((await api(path, 'POST', approval)).status, 503); }
+      finally { config.elevenLabs.apiKey = providerKey; }
+      assert.deepEqual(dispatched(), [[text, narrator]]);
+      const key = crypto.randomUUID();
+      const queued = await api(path, 'POST', approval, key);
+      assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      const job = await run(queued.body.job.id);
+      assert.equal(job.reservedCharacters, 2 * 'look up'.length);
+      assert.equal((await api(path, 'POST', approval, key)).body.job.id, job.id);
+      assert.deepEqual(dispatched(), [[text, narrator], ['look up', narrator], ['look up', narrator]]);
+      const words = (await api(base + '/occurrences')).body.occurrences;
+      assert.ok(words[1].clipAssetId && words[4].clipAssetId);
+      assert.notEqual(words[1].clipAssetId, words[4].clipAssetId);
+      assert.equal((await api(base + '/vocabulary/audio-plan')).body.generateCount, 0);
+    });
+
+    it('keeps completed words after a partial failure and only charges for the missing word on retry', async t => {
+      t.after(async () => { failText = ''; await setMode('cut'); });
+      await selectVoice();
+      const { base, workspace } = await create('Embers glow.');
+      const narration = await api(base + '/narration-jobs', 'POST', { contentRevisionId: workspace.contentRevision.id });
+      assert.equal((await execute(narration.body.job.id)).status, 'SUCCEEDED');
+      const source = (await api(base + '/occurrences')).body;
+      const imported = await api(base + '/vocabulary/import', 'POST', { alignmentId: source.alignmentId, expectedDraftVersion: source.draftVersion,
+        entries: ['ածուխներ', 'փայլում են'].map((translation, i) => ({ occurrenceId: source.occurrences[i].id, translation })) });
+      assert.equal(imported.status, 200);
+      const plan = async () => (await api(base + '/vocabulary/audio-plan')).body;
+      const request = async (draftVersion: number) => {
+        const queued = await api(base + '/vocabulary/audio-jobs', 'POST', {
+          expectedDraftVersion: draftVersion, expectedMode: 'selected_voice', expectedVoiceId: alternate,
+        });
+        assert.equal(queued.status, 202, JSON.stringify(queued.body));
+        return queued.body.job.id;
+      };
+      const first = await plan();
+      assert.equal(first.generateCount, 2);
+      const id = await request(first.draftVersion);
+      const queued = await prisma.audioJob.findUniqueOrThrow({ where: { id } });
+      const [saved, failed] = (queued.requestPayload as unknown as VocabularyAudioPayload).entries;
+      calls = [];
+      failText = failed.text;
+      await run(id, 'FAILED');
+      const remaining = await plan();
+      assert.equal(remaining.reuseCount, 1);
+      assert.equal(remaining.generateCount, 1);
+      const asset = remaining.entries.find((entry: { entryId: string }) => entry.entryId === saved.entryId).assetId;
+      assert.ok(asset);
+      // A translation edit in another tab during synthesis must not waste
+      // the paid take or overwrite the updated translation.
+      const originalFetch = global.fetch;
+      global.fetch = async (url, init) => {
+        if (String(url).includes('/text-to-speech/')) {
+          const update = await api(base + '/vocabulary/' + failed.entryId, 'PATCH', {
+            translations: [{ languageCode: 'hy', translation: 'շողում են' }],
+          });
+          assert.equal(update.status, 200);
+        }
+        return originalFetch(url, init);
+      };
+      const retry = await run(await request(remaining.draftVersion)).finally(() => { global.fetch = originalFetch; });
+      assert.equal(retry.reservedCharacters, failed.text.length);
+      const finished = await plan();
+      assert.equal(finished.generateCount, 0);
+      assert.equal(finished.entries[1].translation, 'շողում են');
+      assert.equal(finished.entries.find((entry: { entryId: string }) => entry.entryId === saved.entryId).assetId, asset);
+      assert.deepEqual(dispatched(), [[saved.text, alternate], [failed.text, alternate], [failed.text, alternate]]);
+    });
+
+    it('preserves existing cuts and publishes a new word in the selected voice without changing narration', async t => {
+      t.after(async () => { await setMode('cut'); });
+      calls = [];
+      const text = 'One ember glows.';
+      const { base, workspace, lesson } = await create(text);
+      const words = async () => (await api(base + '/occurrences')).body;
+      const add = async (index: number, translation: string) => {
+        const source = await words();
+        const imported = await api(base + '/vocabulary/import', 'POST', { alignmentId: source.alignmentId, expectedDraftVersion: source.draftVersion,
+          entries: [{ occurrenceId: source.occurrences[index].id, translation }] });
+        assert.equal(imported.status, 200);
+      };
+      await add(2, 'փայլում է');
+      const narration = await api(base + '/narration-jobs', 'POST', { contentRevisionId: workspace.contentRevision.id, voiceProfileId: narrator });
+      assert.equal((await execute(narration.body.job.id)).status, 'SUCCEEDED');
+      const original = (await api(base)).body.text.sentences[0].assetId;
+      const cut = (await words()).occurrences[2].clipAssetId;
+      assert.ok(cut);
+      await add(1, 'ածուխ');
+      const plan = async () => (await api(base + '/vocabulary/audio-plan')).body;
+      const free = await plan();
+      assert.equal(free.extractCount, 1);
+      assert.equal(free.generateCount, 0);
+      await selectVoice();
+      const paid = await plan();
+      assert.equal(paid.mode, 'selected_voice');
+      assert.equal(paid.voiceId, alternate);
+      assert.equal(paid.reuseCount, 1);
+      assert.equal(paid.generateCount, 1);
+      assert.equal(paid.extractCount, 0);
+      const queue = (expectedMode: string, expectedVoiceId: string) => api(base + '/vocabulary/audio-jobs', 'POST',
+        { expectedDraftVersion: paid.draftVersion, expectedMode, expectedVoiceId });
+      assert.equal((await queue(free.mode, free.voiceId)).status, 409);
+      assert.equal((await queue(paid.mode, narrator)).status, 409);
+      const queued = await queue(paid.mode, paid.voiceId);
+      assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      assert.equal((await run(queued.body.job.id)).reservedCharacters, 'ember'.length);
+      const ember = (await words()).occurrences[1];
+      assert.ok(ember.clipAssetId);
+      const path = base + '/vocabulary/' + ember.entryId + '/clip';
+      const info = (await api(path)).body;
+      assert.equal(info.voiceId, alternate);
+      assert.equal(info.narrationVoiceId, narrator);
+      const preview = (voiceId: string) => api(path + '/previews', 'POST',
+        { expectedDraftVersion: info.draftVersion, pronunciation: 'EMber', voiceId });
+      assert.equal((await preview('unauthorized-voice')).status, 400);
+      await run((await preview(narrator)).body.job.id);
+      assert.equal((await words()).occurrences[1].clipAssetId, ember.clipAssetId, 'previewing another voice does not replace the clip');
+      assert.equal((await setMode('cut')).status, 200);
+      assert.equal((await plan()).reuseCount, 2);
+      assert.equal((await words()).occurrences[2].clipAssetId, cut);
+      assert.equal((await api(base)).body.text.sentences[0].assetId, original);
+      const published = await api(`/admin/lessons/${lesson.id}/publish`, 'POST', {});
+      assert.equal(published.status, 201, JSON.stringify(published.body));
+      const recording = await prisma.vocabularyRecording.findFirstOrThrow({ where: { assetId: ember.clipAssetId } });
+      assert.equal(recording.voiceId, alternate);
+      const retake = await api(base + '/narration-jobs', 'POST', { contentRevisionId: workspace.contentRevision.id, regenerateSentenceIndex: 0 });
+      assert.equal((await execute(retake.body.job.id)).status, 'SUCCEEDED');
+      const refreshed = (await words()).occurrences;
+      assert.equal(refreshed[1].clipAssetId, ember.clipAssetId, 'standalone speech survives a new take');
+      assert.equal(refreshed[2].clipAssetId, cut, 'the existing word clip survives a sentence retake');
+      assert.deepEqual(dispatched(), [[text, narrator], ['ember', alternate], ['EMber', narrator], [text, narrator]]);
+    });
+  });
+
   it('keeps sentence clips across text-only saves, shifted timings and reuse of saved recordings', async () => {
     const { base, lesson, workspace } = await create('It rains. Birds sing. We look up.');
     const generate = async (contentRevisionId: string) => {
@@ -642,16 +905,16 @@ describe('sentence generation through authoring API', () => {
       assert.equal((await api(base + '/content-revisions', 'POST', { text })).status, 201);
       const pending = await plan();
       assert.equal(pending.canPrepare, false);
-      assert.equal(pending.reuseCount, 2);
-      assert.equal(pending.extractCount, 2);
-      assert.deepEqual((await selected()).map((w: any) => w.clipAssetId), [original[0].clipAssetId, null, null, original[3].clipAssetId]);
+      assert.equal(pending.reuseCount, 4);
+      assert.equal(pending.extractCount, 0);
+      assert.deepEqual((await selected()).map((w: any) => w.clipAssetId), original.map((word: any) => word.clipAssetId));
     }
     await generate((await api(base)).body.text.contentRevision.id);
     assert.deepEqual(calls.map(c => c.text), ['Birds sing very softly.']);
     const shifted = await selected();
     assert.equal(shifted[0].clipAssetId, original[0].clipAssetId);
     assert.equal(shifted[3].clipAssetId, original[3].clipAssetId);
-    for (const i of [1, 2]) assert.ok(shifted[i].clipAssetId && shifted[i].clipAssetId !== original[i].clipAssetId);
+    for (const i of [1, 2]) assert.equal(shifted[i].clipAssetId, original[i].clipAssetId);
     const delta = shifted[3].speechStartSample - original[3].speechStartSample;
     assert.ok(delta > 0);
     assert.equal(shifted[3].cutStartSample, original[3].cutStartSample + delta);
@@ -661,7 +924,7 @@ describe('sentence generation through authoring API', () => {
     assert.equal(published.status, 201, JSON.stringify(published.body));
     const release = await prisma.lessonPublication.findUniqueOrThrow({ where: { id: published.body.publicationId } });
     assert.ok(release.assetIds.includes(original[0].clipAssetId) && release.assetIds.includes(original[3].clipAssetId));
-    assert.ok(!release.assetIds.includes(original[1].clipAssetId) && !release.assetIds.includes(original[2].clipAssetId));
+    assert.ok(release.assetIds.includes(original[1].clipAssetId) && release.assetIds.includes(original[2].clipAssetId));
 
     const saved = (await api(base)).body.text;
     assert.equal((await api(base + '/sentences/sentence-2/explanation', 'PUT', {
@@ -678,7 +941,7 @@ describe('sentence generation through authoring API', () => {
     const partial = await api(base + '/narration-jobs', 'POST', { contentRevisionId, sentenceIndex: 1 });
     assert.equal((await execute(partial.body.job.id)).status, 'SUCCEEDED');
     assert.equal((await plan()).canPrepare, false);
-    assert.deepEqual((await selected()).map((w: any) => w.clipAssetId), [original[0].clipAssetId, null, null, original[3].clipAssetId]);
+    assert.deepEqual((await selected()).map((w: any) => w.clipAssetId), original.map((word: any) => word.clipAssetId));
     assert.equal((await api(`/admin/lessons/${lesson.id}/publish`, 'POST', {})).status, 422);
     await generate(contentRevisionId);
     assert.deepEqual(calls.map(c => c.text), ['Birds sing', 'very softly.']);
@@ -691,7 +954,7 @@ describe('sentence generation through authoring API', () => {
     const translations = (words: any[]) => words.map(w => w.translations[0].translation);
     assert.deepEqual(translations(restored), translations(original));
     for (const i of [0, 3]) assert.equal(restored[i].clipAssetId, original[i].clipAssetId);
-    for (const i of [1, 2]) assert.ok(restored[i].clipAssetId && restored[i].clipAssetId !== shifted[i].clipAssetId);
+    for (const i of [1, 2]) assert.equal(restored[i].clipAssetId, shifted[i].clipAssetId);
     const republished = await api(`/admin/lessons/${lesson.id}/publish`, 'POST', {});
     assert.equal(republished.status, 201, JSON.stringify(republished.body));
     assert.equal((await plan()).reuseCount, 4);
@@ -784,7 +1047,109 @@ describe('sentence generation through authoring API', () => {
     assert.equal((await words())[5].clipAssetId, job.resultAssetId);
     await generate(1);
     const refreshed = (await words())[5];
-    assert.ok(refreshed.clipAssetId && refreshed.clipAssetId !== job.resultAssetId);
+    assert.equal(refreshed.clipAssetId, job.resultAssetId);
+  });
+
+  describe('saved vocabulary protection', () => {
+    async function fixture(text: string, ranges: number[][]) {
+      const { base, lesson } = await create(text);
+      const draft = async () => (await api(base + '/occurrences')).body;
+      const selected = async () => (await draft()).occurrences.filter((w: any) => w.selected);
+      const generate = async () => {
+        const contentRevisionId = (await api(base)).body.text.contentRevision.id;
+        const job = await api(base + '/narration-jobs', 'POST', { contentRevisionId });
+        assert.equal((await execute(job.body.job.id)).status, 'SUCCEEDED');
+      };
+      const edit = async (value: string) => api(base + '/content-revisions', 'POST', {
+        text: value, expectedDraftVersion: (await draft()).draftVersion, sourceLanguage: 'EN',
+      });
+      const publish = () => api('/admin/lessons/' + lesson.id + '/publish', 'POST', {});
+      await generate();
+      const data = await draft();
+      const imported = await api(base + '/vocabulary/import', 'POST', {
+        alignmentId: data.alignmentId, expectedDraftVersion: data.draftVersion,
+        entries: ranges.map(([first, last]) => ({ occurrenceId: data.occurrences[first].id,
+          endOccurrenceId: last === undefined ? null : data.occurrences[last].id, translation: 'բառ' + first })),
+      });
+      assert.equal(imported.status, 200);
+      const q = await api(base + '/vocabulary/audio-jobs', 'POST', { expectedDraftVersion: (await draft()).draftVersion });
+      await runGenerateVocabularyJob(prisma, await prisma.audioJob.update({ where: { id: q.body.job.id }, data: { status: 'RUNNING' } }));
+      assert.equal((await publish()).status, 201);
+      const original = await selected();
+      assert.equal(original.length, ranges.length);
+      assert.ok(original.every((word: any) => word.clipAssetId));
+      const restore = async () => api(base + '/vocabulary/restore', 'POST', { expectedDraftVersion: (await draft()).draftVersion });
+      return { base, draft, original, selected, generate, edit, publish, restore };
+    }
+    const identity = (words: any[]) => words.map(w => [w.translations[0].translation, w.clipAssetId]).sort();
+
+    it('keeps 30 translations and their exact audio on an unchanged duplicate through publication', async () => {
+      const line = Array.from({ length: 30 }, (_, i) => 'Item' + i).join(' ') + '.';
+      const f = await fixture(line + ' ' + line, Array.from({ length: 30 }, (_, i) => [30 + i]));
+      assert.equal((await f.edit('We stand. ' + line)).status, 201);
+      assert.deepEqual(identity(await f.selected()), identity(f.original));
+      await f.generate();
+      assert.deepEqual(identity(await f.selected()), identity(f.original));
+      const published = await f.publish();
+      assert.equal(published.status, 201, JSON.stringify(published.body));
+      const release = (await api('/learner/publications/' + published.body.publicationId)).body.manifest.texts[0];
+      const words = release.occurrences.filter((w: any) => w.learning);
+      assert.deepEqual(words.map((w: any) => [w.learning.translations[0].translation, w.learning.clip.id]).sort(), identity(f.original));
+    });
+
+    it('protects whole phrases, including their interior, and rejects an implicit range change', async () => {
+      const f = await fixture('We look it up. We wait.', [[1, 3], [5]]);
+      const before = await f.draft();
+      const changed = await f.edit('We look him up. We wait.');
+      assert.equal(changed.status, 422);
+      assert.deepEqual(changed.body.affectedWords, ['look it up']);
+      assert.equal((await f.draft()).draftVersion, before.draftVersion);
+      const change = { alignmentId: before.alignmentId, changes: [{ occurrenceId: f.original[0].id, selected: true }] };
+      assert.equal((await api(f.base + '/selection', 'PATCH', change)).status, 422);
+      assert.equal((await api(f.base + '/selection', 'PATCH', { ...change, expectedDraftVersion: before.draftVersion - 1 })).status, 409);
+      assert.deepEqual(identity(await f.selected()), identity(f.original));
+    });
+
+    it('preserves vocabulary through normalized typography, moved sentences and re-recording', async () => {
+      const f = await fixture('We look up. They’re here. Sky is blue.', [[1, 2], [3], [5]]);
+      for (const next of ["We LOOK  up. They're here. Sky is blue.", "Sky is blue. We LOOK  up. They're here."]) {
+        assert.equal((await f.edit(next)).status, 201);
+        assert.deepEqual(identity(await f.selected()), identity(f.original));
+        await f.generate();
+        assert.deepEqual(identity(await f.selected()), identity(f.original));
+        assert.equal((await f.publish()).status, 201);
+      }
+    });
+
+    it('restores an incomplete legacy draft but never overwrites new edits or intentional deletions', async () => {
+      const f = await fixture('We look up. They wait.', [[0], [1, 2], [4]]);
+      await f.edit('Now we look up. They wait.');
+      await f.generate();
+      const d = await f.draft();
+      const [removed, lost, existing] = await f.selected();
+      // Simulate a pre-upgrade draft that failed to copy a phrase.
+      await prisma.wordClip.deleteMany({ where: { entryId: lost.entryId } });
+      await prisma.textVocabularyEntry.delete({ where: { id: lost.entryId } });
+      assert.equal((await f.publish()).status, 422);
+      assert.equal((await api(f.base + '/selection', 'PATCH', { alignmentId: d.alignmentId, expectedDraftVersion: d.draftVersion,
+        changes: [{ occurrenceId: removed.id, selected: false }] })).status, 200);
+      const path = f.base + '/vocabulary/' + existing.entryId;
+      const update = { translations: [{ languageCode: 'hy', translation: 'նոր' }] };
+      assert.equal((await api(path, 'PATCH', { ...update, expectedDraftVersion: d.draftVersion })).status, 409);
+      assert.equal((await api(path, 'PATCH', update)).status, 200);
+      assert.equal((await api(f.base + '/vocabulary/restore', 'POST', { expectedDraftVersion: d.draftVersion })).status, 409);
+      const result = await f.restore();
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.equal(result.body.restoredCount, 1);
+      const recovered = await f.selected();
+      assert.equal(recovered.length, 2);
+      assert.equal(recovered[0].endOccurrenceId, lost.endOccurrenceId);
+      assert.equal(recovered[0].clipAssetId, lost.clipAssetId);
+      assert.equal(recovered[0].translations[0].translation, lost.translations[0].translation);
+      assert.equal(recovered[1].translations[0].translation, 'նոր');
+      assert.equal((await f.publish()).status, 201);
+      assert.equal((await f.restore()).status, 422);
+    });
   });
 
   it('rejects sentence clip preparation after the draft changes', async () => {

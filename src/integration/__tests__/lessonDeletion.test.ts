@@ -62,7 +62,7 @@ describe('lesson deletion retains history and prevents future authoring', () => 
 
   it('blocks queued and running audio even for a previously removed text, without partially deleting', async () => {
     const lesson = await create(), item = lesson.items[1];
-    await api(`/lessons/${lesson.id}`, 'PATCH', { items: [{ id: lesson.items[0].id }] });
+    await api(`/lessons/${lesson.id}`, 'PATCH', { removedItemId: lesson.items[1].id, items: [{ id: lesson.items[0].id }] });
     const job = await prisma.audioJob.create({ data: { textId: item.id, actorId: admin.user.id, kind: 'GENERATE_NARRATION',
       idempotencyKey: crypto.randomUUID(), requestHash: 'test', requestPayload: {} } });
     for (const status of ['QUEUED', 'RUNNING'] as const) {

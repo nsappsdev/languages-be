@@ -9,6 +9,8 @@ import { mapSourceText, persistTextMap } from './textMap';
 import { splitSentences } from './sentenceSegmentation';
 import { inspectReaderDraft, ReaderReleaseError, validReaderAsset } from './readerRelease';
 import { extractMissingClips } from './lessonPublication';
+import { vocabularyAudioSettings } from './vocabularyAudioSettings';
+import { computeContiguousCutBoundaries, CutBoundary } from './wordClipExtraction';
 
 /** Rebuild only timing/derived clips. No code path here can generate speech. */
 export async function refreshDraftTimings(prisma: PrismaClient, textId: string,
@@ -34,6 +36,7 @@ export async function refreshDraftTimings(prisma: PrismaClient, textId: string,
   const sentenceOnly = settings.generationMode === 'sentence-assets';
   let mapping: TextAlignmentResult;
   let sentences: SentenceRecording[] | undefined;
+  let fullTrack: { assetId: string; cuts: CutBoundary[] } | undefined;
   if (sentenceOnly) {
     const state = await sentenceAudioState(prisma, textId, revision.text, revision.sourceLanguage, narration.voiceId,
       workspace.sentenceEndOffsets as number[] | undefined ?? undefined, repair);
@@ -48,6 +51,12 @@ export async function refreshDraftTimings(prisma: PrismaClient, textId: string,
     if (repair) await prisma.audioJob.updateMany({ where: { id: repair.jobId, status: 'RUNNING' }, data: { leaseUntil: new Date(Date.now() + 5 * 60 * 1000) } });
     mapping = (await resolveAudioTiming(prisma, { assetId: narration.asset.id, text: revision.text, audio, alignment: narration.rawAlignment }, repair)).mapping;
     if (mapping.status !== 'OK') mapping = { ...mapSourceText(revision.text, splitSentences(revision.text, revision.sourceLanguage)), diagnostics: mapping.diagnostics };
+    else {
+      const { cuts } = computeContiguousCutBoundaries(mapping.occurrences.map(word => ({
+        ordinal: word.ordinal, speechStartSample: word.speechStartSample!, speechEndSample: word.speechEndSample!,
+      })), audio.frameCount);
+      fullTrack = { assetId: narration.asset.id, cuts };
+    }
   }
   return prisma.$transaction(async tx => {
     await lockText(tx, textId);
@@ -79,13 +88,13 @@ export async function refreshDraftTimings(prisma: PrismaClient, textId: string,
       rawAlignment: narration.rawAlignment ?? Prisma.JsonNull,
       requestSettings: sentences ? { ...(narration.requestSettings as object), sentences } as unknown as Prisma.InputJsonValue : narration.requestSettings!,
     } });
-    const alignment = await persistTextMap(tx, revision, mapping, updatedNarration.id, sentences);
+    const alignment = await persistTextMap(tx, revision, mapping, updatedNarration.id, sentences, fullTrack);
     await tx.textWorkspace.update({ where: { textId }, data: { currentNarrationId: updatedNarration.id, currentAlignmentId: alignment.id,
       draftVersion: { increment: 1 }, approvedTextReleaseId: null, timingValidationKey: `${TIMING_ALGORITHM_VERSION}:${alignment.id}` } });
     if (repair) await tx.audioJob.update({ where: { id: repair.jobId }, data: { status: 'SUCCEEDED', resultId: alignment.id, leaseUntil: null } });
     // Repairing timings also restores derived word clips locally. Historical clips
     // and published releases retain their original IDs and exact bytes.
-    if (mapping.status === 'OK') {
+    if (mapping.status === 'OK' && (await vocabularyAudioSettings(tx)).mode === 'cut') {
       const draft = await inspectReaderDraft(tx, textId);
       if (draft.readiness.narrationValid && draft.readiness.alignmentStatus === 'OK' && !draft.readiness.selectedMissingTranslationCount)
         await extractMissingClips(tx, draft);

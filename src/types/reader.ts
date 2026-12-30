@@ -18,6 +18,8 @@ export interface ReaderOccurrence {
   endSample: number;
   learning: null | {
     entryId: string;
+    // Older releases and initial selections use entryId as their identity.
+    originId?: string;
     translations: { languageCode: string; translation: string }[];
     clip: ReaderAsset;
     clipSource?: 'VOCABULARY' | 'EDITED';

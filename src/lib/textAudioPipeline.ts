@@ -8,7 +8,9 @@ import { config } from '../config';
 import { lockText } from './authoringTransaction';
 import { inspectReaderDraft } from './readerRelease';
 import { extractMissingClips } from './lessonPublication';
+import { vocabularyAudioSettings } from './vocabularyAudioSettings';
 import { generateSentenceAssets, SentenceFailure } from './sentenceNarration';
+import { computeContiguousCutBoundaries } from './wordClipExtraction';
 import { persistTextMap } from './textMap';
 import { refreshDraftTimings } from './draftTimingRepair';
 import { TIMING_ALGORITHM_VERSION } from './audioTiming';
@@ -71,7 +73,7 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
           currentNarrationId: narration.id, currentAlignmentId: alignment.id, approvedTextReleaseId: null, draftVersion: { increment: 1 },
         } });
         await completeJob(tx, job.id, { resultId: alignment.id });
-        if (updated.count && state.mapping.status === 'OK') {
+        if (updated.count && state.mapping.status === 'OK' && (await vocabularyAudioSettings(tx)).mode === 'cut') {
           // Finalize derived clips before the admin sees the successful job. Keep
           // paid takes if a local cut fails so Prepare can retry without speech.
           await tx.$executeRaw`SAVEPOINT sentence_clips`;
@@ -162,7 +164,10 @@ export async function runGenerateNarrationJob(prisma: PrismaClient, job: AudioJo
       frameCount: result.audio.frameCount,
     });
 
-    const alignment = await persistTextMap(tx, contentRevision, mapping, narration.id);
+    const cuts = mapping.status === 'OK' ? computeContiguousCutBoundaries(mapping.occurrences.map(word => ({
+      ordinal: word.ordinal, speechStartSample: word.speechStartSample!, speechEndSample: word.speechEndSample!,
+    })), result.audio.frameCount).cuts : [];
+    const alignment = await persistTextMap(tx, contentRevision, mapping, narration.id, [], { assetId: asset.id, cuts });
 
     // A completed job belongs to its saved revision, even if the admin has edited meanwhile.
     await tx.textWorkspace.updateMany({

@@ -6,6 +6,7 @@ import { ELEVEN_LABS_MODEL, ELEVEN_LABS_OUTPUT_FORMAT, generateNarration, Provid
 import { decodeWav, DecodedWav, encodeWav } from './pcmWav';
 import { validReaderAsset } from './readerRelease';
 import { splitSentences, SentenceSpan } from './sentenceSegmentation';
+import type { SavedSentenceSpan } from './sentenceTakes';
 import { buildTextAlignment, ElevenLabsCharacterAlignment, TextAlignmentResult } from './textOccurrenceAlignment';
 import { mapSourceText } from './textMap';
 import { resolveAudioTiming, TimingDb } from './audioTiming';
@@ -37,12 +38,13 @@ function sentenceRequestHash(request: { text: string; voiceId: string; previousT
 }
 
 // A sentence can move or gain new neighbors without changing its recording.
-// Repeated lines have independent takes, numbered only among identical lines.
-function sentenceKeys(spans: SentenceSpan[], language: string, voiceId: string) {
+// Each duplicate retains its own take even if an earlier copy disappears.
+function sentenceKeys(spans: SavedSentenceSpan[], language: string, voiceId: string) {
   const counts = new Map<string, number>();
-  return spans.map(({ text }) => {
-    const occurrence = counts.get(text) ?? 0;
-    counts.set(text, occurrence + 1);
+  return spans.map(({ text, take }) => {
+    const ordinal = counts.get(text) ?? 0;
+    counts.set(text, ordinal + 1);
+    const occurrence = take ?? ordinal;
     return computeRequestHash({ text, language, voiceId, occurrence, model: ELEVEN_LABS_MODEL,
       format: ELEVEN_LABS_OUTPUT_FORMAT, settingsVersion: 1 });
   });
@@ -50,7 +52,14 @@ function sentenceKeys(spans: SentenceSpan[], language: string, voiceId: string) 
 
 // Read pre-upgrade context-dependent keys without modifying old jobs or assets.
 async function recordingKeys(db: TimingDb, textId: string, spans: SentenceSpan[], language: string, voiceId: string) {
-  const keys = sentenceKeys(spans, language, voiceId);
+  const workspace = await db.textWorkspace.findUniqueOrThrow({ where: { textId }, select: { currentAlignmentId: true } });
+  const alignment = workspace.currentAlignmentId && await db.textAlignment.findFirst({
+    where: { id: workspace.currentAlignmentId, textId }, select: { sentences: true },
+  });
+  const saved = alignment ? alignment.sentences as unknown as SavedSentenceSpan[] : [];
+  const current = saved.length === spans.length && spans.every((s, i) => s.text === saved[i].text &&
+    s.charStart === saved[i].charStart && s.charEnd === saved[i].charEnd);
+  const keys = sentenceKeys(current ? saved : spans, language, voiceId);
   const rows = await db.sentenceAudio.findMany({ where: { textId }, orderBy: { updatedAt: 'desc' },
     select: { requestHash: true, ownerJobId: true } });
   const known = new Set(rows.map(row => row.requestHash));

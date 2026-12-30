@@ -6,6 +6,9 @@ import { prisma } from '../lib/prisma';
 import { fontBytes, lockSettings, settingsDto } from '../lib/readerFonts';
 import { ReaderReleaseError } from '../lib/readerRelease';
 import { MAX_LESSON_TEXT_LIMIT } from '../lib/lessonTextLimit';
+import { listElevenLabsVoices } from '../lib/elevenLabsVoices';
+import { previewElevenLabsVoice } from '../lib/elevenLabsPreview';
+import { MAX_NARRATION_CHARACTERS } from '../lib/elevenLabsNarration';
 
 const router = Router();
 
@@ -77,7 +80,10 @@ const settingsFieldsSchema = z.object({
   libraryFadeDurationMs: z.number().int().min(0).max(10000).optional(),
   libraryPlaySentenceAfterMiss: z.boolean().optional(),
   libraryPlaySentenceOnLongPress: z.boolean().optional(),
+  lessonSplitPunctuation: z.string().regex(/^\.,?:?;?$/, 'Choose a period and optional comma, colon or semicolon.').optional(),
   maxLessonTextCharacters: z.number().int().min(1).max(MAX_LESSON_TEXT_LIMIT).optional(),
+  vocabularyAudioMode: z.enum(['cut', 'same_voice', 'selected_voice']).optional(),
+  vocabularyVoiceId: z.string().trim().min(1).max(200).nullable().optional(),
   updatePolicyEnabled: z.boolean().optional(),
   latestAndroidBuildNumber: z.number().int().min(0).optional(),
   minAndroidBuildNumber: z.number().int().min(0).optional(),
@@ -123,7 +129,39 @@ function isModeObject(mode: Prisma.JsonValue): mode is Prisma.JsonObject {
   return mode !== null && typeof mode === 'object' && !Array.isArray(mode);
 }
 
-router.get('/settings', authenticate, async (_req, res) => {
+router.get('/admin/elevenlabs/voices', authenticate, async (req: AuthenticatedRequest, res) => {
+  if (req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin access required' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    return res.json({ voices: await listElevenLabsVoices() });
+  } catch (error) {
+    if (error instanceof ReaderReleaseError) return res.status(error.status).json({ message: error.message });
+    return res.status(500).json({ message: 'Failed to load voices.' });
+  }
+});
+
+const previewSchema = z.object({
+  voiceId: z.string().trim().min(1).max(200),
+  text: z.string().trim().min(1).max(MAX_NARRATION_CHARACTERS),
+}).strict();
+
+router.post('/admin/elevenlabs/preview', authenticate, async (req: AuthenticatedRequest, res) => {
+  if (req.user?.role !== 'admin') return res.status(403).json({ message: 'Admin access required' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  const parsed = previewSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ message: `Choose a voice and enter 1 to ${MAX_NARRATION_CHARACTERS} characters.` });
+  try {
+    const { bytes, cached } = await previewElevenLabsVoice(parsed.data.voiceId, parsed.data.text);
+    res.setHeader('X-Voice-Preview', cached ? 'cached' : 'generated');
+    res.setHeader('Access-Control-Expose-Headers', 'X-Voice-Preview');
+    return res.type('audio/wav').send(bytes);
+  } catch (error) {
+    if (error instanceof ReaderReleaseError) return res.status(error.status).json({ message: error.message });
+    return res.status(500).json({ message: 'Could not prepare the voice preview. Check the private audio storage.' });
+  }
+});
+
+router.get('/settings', authenticate, async (req: AuthenticatedRequest, res) => {
   try {
     const settings = await prisma.appSettings.upsert({
       where: { id: SETTINGS_ID },
@@ -131,7 +169,10 @@ router.get('/settings', authenticate, async (_req, res) => {
       update: {},
     });
     res.setHeader('Cache-Control', 'private, no-store');
-    res.json({ settings: await settingsDto(prisma, settings) });
+    const dto = await settingsDto(prisma, settings);
+    if (req.user?.role === 'admin') return res.json({ settings: dto });
+    const { vocabularyVoiceId, vocabularyAudioMode, ...readerSettings } = dto;
+    res.json({ settings: readerSettings });
   } catch {
     res.status(500).json({ message: 'Failed to load settings' });
   }
@@ -150,6 +191,17 @@ router.patch('/settings', authenticate, async (req: AuthenticatedRequest, res) =
   }
 
   try {
+    // Validate the pair before taking the settings lock. Other edits should
+    // work even if ElevenLabs is offline or the saved voice was removed.
+    const { vocabularyAudioMode, vocabularyVoiceId } = parsed.data;
+    if (vocabularyAudioMode === 'selected_voice') {
+      if (!vocabularyVoiceId || !(await listElevenLabsVoices()).some(v => v.voiceId === vocabularyVoiceId))
+        throw new ReaderReleaseError(400, 'Choose an available ElevenLabs voice for word and phrase audio.');
+    } else if (vocabularyAudioMode) {
+      parsed.data.vocabularyVoiceId = null;
+    } else if (vocabularyVoiceId !== undefined) {
+      throw new ReaderReleaseError(400, 'Send the word audio mode with the voice selection.');
+    }
     const settings = await prisma.$transaction(async tx => {
       const current = await lockSettings(tx);
       const { expectedUpdatedAt, ...changes } = parsed.data;

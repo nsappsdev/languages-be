@@ -3,16 +3,17 @@ import { z } from 'zod';
 import { authenticate, AuthenticatedRequest } from '../middleware/authenticate';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
-import { ensureWorkspace, saveContentRevision } from '../lib/textWorkspaces';
+import { ensureWorkspace, recoverSentenceEnds, saveContentRevision } from '../lib/textWorkspaces';
+import { restoreVocabulary } from '../lib/restoreVocabulary';
 import { importVocabulary, setSelection, setTranslations } from '../lib/textVocabulary';
-import { Prisma } from '@prisma/client';
+import { Prisma, VocabularyAudioMode } from '@prisma/client';
 import { inspectReaderDraft, ReaderReleaseError } from '../lib/readerRelease';
 import { createOrReplayJob, requeueJob, JobConflictError } from '../lib/audioJobs';
 import { TextWorkspaceError } from '../lib/textWorkspaces';
 import { lockText } from '../lib/authoringTransaction';
 import { requestVocabularyAudio, vocabularyAudioPlan } from '../lib/standaloneVocabulary';
 import { requestWordPreview, saveWordAudio, wordAudioInfo } from '../lib/wordAudioEditor';
-import { revisedSentenceEnds, splitSentences } from '../lib/sentenceSegmentation';
+import { automaticSentenceEnds, splitSentences } from '../lib/sentenceSegmentation';
 import { sentenceAudioState, SentenceRecording } from '../lib/sentenceNarration';
 import { saveSentencePlan } from '../lib/textMap';
 import { refreshDraftTimings } from '../lib/draftTimingRepair';
@@ -64,7 +65,7 @@ router.get(
     const context = await loadTextContext(req.params.lessonId, req.params.textId);
     if (!context) return res.status(404).json({ message: 'Text not found' });
 
-    const [contentRevision, narration, alignment, activeJob, vocabularyJob, latestJob] = await Promise.all([
+    const [contentRevision, narration, alignment, activeJob, vocabularyJob, latestJob, settings] = await Promise.all([
       context.workspace.currentContentRevisionId
         ? prisma.textContentRevision.findUnique({ where: { id: context.workspace.currentContentRevisionId } })
         : null,
@@ -77,18 +78,12 @@ router.get(
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_NARRATION', status: { in: ['QUEUED', 'RUNNING'] } } }),
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_VOCABULARY', status: { in: ['QUEUED', 'RUNNING'] } }, select: { id: true, requestPayload: true } }),
       prisma.audioJob.findFirst({ where: { textId: context.item.id, kind: 'GENERATE_NARRATION' }, orderBy: { createdAt: 'desc' } }),
+      prisma.appSettings.findUnique({ where: { id: 'global' }, select: { lessonSplitPunctuation: true } }),
     ]);
     const lastRequest = (activeJob ?? latestJob)?.requestPayload as { contentRevisionId?: string; sentenceEndOffsets?: number[]; voiceId?: string } | undefined;
 
-    let ends = context.workspace.sentenceEndOffsets as number[] | null ?? (lastRequest?.contentRevisionId === contentRevision?.id ? lastRequest?.sentenceEndOffsets : undefined);
-    // Older versions cleared the reviewed breaks on edit. Preview a recovered
-    // plan without writing on GET. Admin sends these offsets with the next job.
-    if (!ends && contentRevision && !narration && lastRequest?.sentenceEndOffsets && lastRequest.contentRevisionId) {
-      const prior = await prisma.textContentRevision.findFirst({ where: {
-        id: lastRequest.contentRevisionId, textId: context.item.id, sourceLanguage: contentRevision.sourceLanguage,
-      } });
-      if (prior) ends = revisedSentenceEnds(prior.text, contentRevision.text, prior.sourceLanguage, lastRequest.sentenceEndOffsets);
-    }
+    const ends = context.workspace.sentenceEndOffsets as number[] | null ??
+      (contentRevision ? await recoverSentenceEnds(prisma, contentRevision, !!narration, lastRequest) : undefined);
     const savedSentences = (narration?.requestSettings as { sentences?: SentenceRecording[] } | null)?.sentences;
     const useSaved = narration?.contentRevisionId === contentRevision?.id ? savedSentences : undefined;
     // A failed batch can leave new recordings and errors outside the last saved narration.
@@ -112,6 +107,8 @@ router.get(
         activeNarrationJobId: activeJob?.id ?? null,
         latestNarrationJobId: latestJob?.id ?? null,
         sentenceEndOffsets: ends,
+        automaticSentenceEndOffsets: contentRevision
+          ? automaticSentenceEnds(contentRevision.text, contentRevision.sourceLanguage, settings?.lessonSplitPunctuation) : undefined,
         sentences,
         sentenceExplanations: activeSentences.flatMap(sentence => {
           const saved = explanations.find(item => item.charStart === sentence.charStart && item.charEnd === sentence.charEnd);
@@ -352,11 +349,12 @@ router.post(clipPath + '/previews', authenticate, run(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const { lessonId, textId, entryId } = req.params;
   if (!await loadTextContext(lessonId, textId)) return res.status(404).json({ message: 'Text not found' });
-  const parsed = z.object({ expectedDraftVersion: version, pronunciation: z.string().trim().min(1).max(300) }).strict().safeParse(req.body);
+  const parsed = z.object({ expectedDraftVersion: version, pronunciation: z.string().trim().min(1).max(300),
+    voiceId: z.string().min(1).max(200).optional() }).strict().safeParse(req.body);
   const key = req.header('Idempotency-Key');
   if (!parsed.success || !key || key.length > 200) return res.status(400).json({ message: 'Provide a pronunciation of 1–300 characters, draft version and request key.' });
   const { job, replay } = await requestWordPreview(prisma, textId, entryId, req.user!.id, key,
-    parsed.data.expectedDraftVersion, parsed.data.pronunciation);
+    parsed.data.expectedDraftVersion, parsed.data.pronunciation, parsed.data.voiceId);
   return res.status(202).json({ job: { id: job.id, status: job.status }, replay });
 }));
 router.put(clipPath, authenticate, run(async (req, res) => {
@@ -373,17 +371,19 @@ router.get('/admin/lessons/:lessonId/texts/:textId/vocabulary/audio-plan', authe
   const context = await loadTextContext(req.params.lessonId, req.params.textId);
   if (!context) return res.status(404).json({ message: 'Text not found' });
   res.setHeader('Cache-Control', 'private, no-store');
-  return res.json(await vocabularyAudioPlan(prisma, context.item.id));
+  return res.json(await vocabularyAudioPlan(prisma, context.item.id, req.query.useDefaults === 'true'));
 }));
 
 router.post('/admin/lessons/:lessonId/texts/:textId/vocabulary/audio-jobs', authenticate, run(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const context = await loadTextContext(req.params.lessonId, req.params.textId);
   if (!context) return res.status(404).json({ message: 'Text not found' });
-  const parsed = z.object({ expectedDraftVersion: z.number().int().nonnegative() }).strict().safeParse(req.body);
+  const parsed = z.object({ expectedDraftVersion: z.number().int().nonnegative(),
+    expectedMode: z.nativeEnum(VocabularyAudioMode).optional(), expectedVoiceId: z.string().min(1).max(200).optional(),
+  }).strict().safeParse(req.body);
   const key = req.header('Idempotency-Key');
   if (!parsed.success || !key || key.length > 200) return res.status(400).json({ message: 'Provide the draft version and an Idempotency-Key header.' });
-  const { job, replay } = await requestVocabularyAudio(prisma, context.item.id, req.user!.id, key, parsed.data.expectedDraftVersion);
+  const { job, replay } = await requestVocabularyAudio(prisma, context.item.id, req.user!.id, key, parsed.data);
   return res.status(202).json({ job: { id: job.id, status: job.status }, replay });
 }));
 
@@ -427,23 +427,21 @@ router.get(
     if (!alignmentId) {
       return res.status(404).json({ message: 'No alignment available yet for this text' });
     }
-    const alignment = await prisma.textAlignment.findFirst({ where: { id: alignmentId, textId: context.item.id } });
-    if (!alignment) return res.status(404).json({ message: 'Alignment not found for this text' });
-
     const draft = await inspectReaderDraft(prisma, context.item.id);
-    if (alignmentId !== context.workspace.currentAlignmentId) return res.status(409).json({ message: "Text alignment changed. Reload the text." });
-    const [occurrences, entries] = await Promise.all([
-      prisma.wordOccurrence.findMany({ where: { alignmentId }, orderBy: { ordinal: 'asc' } }),
-      prisma.textVocabularyEntry.findMany({ where: { alignmentId }, include: { translations: true, wordClips: true } }),
-    ]);
-    const entryByOccurrence = new Map(entries.map((entry) => [entry.occurrenceId, entry]));
+    const { alignment } = draft;
+    if (alignmentId !== alignment?.id || alignment.textId !== context.item.id) {
+      const previous = await prisma.textAlignment.findFirst({ where: { id: alignmentId, textId: context.item.id }, select: { id: true } });
+      if (!previous) return res.status(404).json({ message: 'Alignment not found for this text' });
+      return res.status(409).json({ message: 'Text alignment changed. Reload the text.' });
+    }
+    const entryByOccurrence = new Map(draft.entries.map((entry) => [entry.occurrenceId, entry]));
 
     return res.json({
       alignmentId,
       draftVersion: draft.workspace.draftVersion,
       status: alignment.status,
       sentences: alignment.sentences,
-      occurrences: occurrences.map((occurrence) => {
+      occurrences: alignment.occurrences.map((occurrence) => {
         const entry = entryByOccurrence.get(occurrence.id);
         return {
           id: occurrence.id,
@@ -469,6 +467,7 @@ router.get(
 );
 
 const selectionSchema = z.object({
+  expectedDraftVersion: z.number().int().positive().optional(),
   alignmentId: z.string().min(1),
   changes: z
     .array(z.object({ occurrenceId: z.string().min(1), endOccurrenceId: z.string().min(1).nullable().optional(), selected: z.boolean() }))
@@ -494,6 +493,7 @@ router.patch(
         textId: context.item.id,
         alignmentId: parsed.data.alignmentId,
         changes: parsed.data.changes,
+        expectedDraftVersion: parsed.data.expectedDraftVersion,
       });
       return res.json({ entries });
     } catch (error) {
@@ -522,16 +522,26 @@ router.post('/admin/lessons/:lessonId/texts/:textId/vocabulary/import', authenti
   return res.json({ entries, importedCount: entries.length });
 }));
 
+router.post('/admin/lessons/:lessonId/texts/:textId/vocabulary/restore', authenticate, run(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const context = await loadTextContext(req.params.lessonId, req.params.textId);
+  if (!context) return res.status(404).json({ message: 'Text not found' });
+  const parsed = z.object({ expectedDraftVersion: z.number().int().positive() }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ message: 'Refresh the draft before restoring vocabulary.' });
+  return res.json(await restoreVocabulary(prisma, context.item.id, parsed.data.expectedDraftVersion));
+}));
+
 const translationsSchema = z.object({
+  expectedDraftVersion: z.number().int().positive().optional(),
   translations: z
     .array(
       z.object({
         languageCode: z.string().min(2).max(10),
-        translation: z.string().min(0).max(2000),
+        translation: z.string().trim().min(1).max(2000),
         usageExample: z.string().max(2000).optional(),
       }),
     )
-    .max(20),
+    .min(1).max(20),
 });
 
 router.patch(
@@ -552,6 +562,7 @@ router.patch(
         entryId: req.params.entryId,
         textId: context.item.id,
         translations: parsed.data.translations,
+        expectedDraftVersion: parsed.data.expectedDraftVersion,
       });
       return res.json({ entry });
     } catch (error) {

@@ -1,15 +1,67 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { retainedRanges, revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
+import { automaticSentenceEnds, retainedRanges, retainedWordMap, revisedSentenceEnds, splitSentences } from '../sentenceSegmentation';
 import { assembleSentences, mapSentenceRecordings } from '../sentenceNarration';
 import { buildTextAlignment } from '../textOccurrenceAlignment';
 
 describe('sentence audio boundaries and assembly', () => {
+  it('keeps every selected offset when one edit also splits 335 sentences into 670 units', () => {
+    const before = Array.from({ length: 335 }, (_, i) => 'Word' + i + ', here we go.').join(' ');
+    const after = before.replace('here', 'there');
+    const units = {
+      before: splitSentences(before, 'en', automaticSentenceEnds(before, 'en', '.')),
+      after: splitSentences(after, 'en', automaticSentenceEnds(after, 'en', '.,')),
+    };
+    assert.equal(units.before.length, 335);
+    assert.equal(units.after.length, 670);
+    const matches = retainedWordMap(before, after, 'en', units);
+    for (const word of before.matchAll(/Word\d+/g)) {
+      assert.equal(matches.get(word.index!), word.index! === 0 ? 0 : word.index! + 1);
+    }
+    assert.equal(matches.size, 335 * 4 - 1);
+  });
+
+  it('splits at all four authoring marks by default and keeps natural questions and exclamations', () => {
+    const text = 'Wait, listen: first; second. then stop! Ready? Go.';
+    const parts = (punctuation?: string) => splitSentences(text, 'en', automaticSentenceEnds(text, 'en', punctuation))
+      .map(span => span.text);
+    assert.deepEqual(parts(), ['Wait,', 'listen:', 'first;', 'second.', 'then stop!', 'Ready?', 'Go.']);
+    assert.deepEqual(parts('.'), ['Wait, listen: first; second.', 'then stop!', 'Ready?', 'Go.']);
+    assert.deepEqual(parts('.:;'), ['Wait, listen:', 'first;', 'second.', 'then stop!', 'Ready?', 'Go.']);
+  });
+
+  it('keeps abbreviations, numbers, times and domains intact during automatic splitting', () => {
+    const text = 'Dr. Smith paid 1,234.50 at 12:30, e.g. via example.org and docs2.example.com; check again.';
+    const spans = splitSentences(text, 'en', automaticSentenceEnds(text, 'en'));
+    assert.deepEqual(spans.map(span => span.text),
+      ['Dr. Smith paid 1,234.50 at 12:30,', 'e.g. via example.org and docs2.example.com;', 'check again.']);
+  });
+
+  it('keeps adjacent punctuation and closing quotes together at the original source offsets', () => {
+    const text = '  “Hi 😀,”\t wait...  now:;go,again.\n  ';
+    const ends = automaticSentenceEnds(text, 'en');
+    assert.deepEqual(ends, [text.indexOf('”') + 1, text.indexOf('...') + 3, text.indexOf(';') + 1,
+      text.lastIndexOf(',') + 1, text.length]);
+    const spans = splitSentences(text, 'en', ends);
+    assert.deepEqual(spans.map(span => span.text), ['“Hi 😀,”', 'wait...', 'now:;', 'go,', 'again.']);
+    for (const span of spans) assert.equal(text.slice(span.charStart, span.charEnd), span.text);
+  });
+
   it('anchors an unchanged sentence before matching a shared opening phrase', () => {
     const text = 'The bank approves loans.';
     const added = 'The bank of the river is wet. ';
     const runs = retainedRanges(text, added + text, 'en');
     assert.deepEqual(runs, [{ start: 0, end: text.length, shift: added.length }]);
+  });
+
+  it('keeps a manual break on the original comma-delimited unit after a similar opening is inserted', () => {
+    const before = 'The bank approves loans, and we pay.';
+    const prefix = 'The bank of the river is wet, ';
+    const after = prefix + before;
+    const ends = [before.indexOf(' approves'), ...automaticSentenceEnds(before, 'en')];
+    const updated = revisedSentenceEnds(before, after, 'en', ends, '.,:;');
+    assert.deepEqual(splitSentences(after, 'en', updated).map(s => s.text),
+      [prefix.trim(), 'The bank', 'approves loans,', 'and we pay.']);
   });
 
   it('retains phrases in small edits next to a large replacement', () => {

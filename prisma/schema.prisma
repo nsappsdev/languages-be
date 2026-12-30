@@ -207,6 +207,12 @@ model EffectType {
   nameKey String @unique
 }
 
+enum VocabularyAudioMode {
+  cut
+  same_voice
+  selected_voice
+}
+
 model AppSettings {
   id                          String   @id @default("global")
   readingModes                Json     @default("[{\"id\":\"introduction\",\"enabled\":true,\"displayName\":\"Listen\",\"order\":0},{\"id\":\"deep_learning\",\"enabled\":true,\"displayName\":\"Read\",\"order\":1},{\"id\":\"teaching\",\"enabled\":true,\"displayName\":\"Deep Learning\",\"order\":2,\"unknownWordRepetitions\":5,\"repeatSentenceWhenUnknownCountAtLeast\":2,\"sentenceRepetitions\":2}]")
@@ -232,6 +238,9 @@ model AppSettings {
   libraryPlaySentenceAfterMiss Boolean @default(true)
   libraryPlaySentenceOnLongPress Boolean @default(true)
   maxLessonTextCharacters     Int      @default(5000)
+  lessonSplitPunctuation      String   @default(".,:;")
+  vocabularyAudioMode         VocabularyAudioMode @default(cut)
+  vocabularyVoiceId           String?
   updatePolicyEnabled         Boolean  @default(false)
   latestAndroidBuildNumber    Int      @default(0)
   minAndroidBuildNumber       Int      @default(0)
@@ -268,6 +277,7 @@ model ReaderFont {
 // ---------------------------------------------------------------------------
 
 model TextWorkspace {
+  removedVocabularyIds    String[]  @default([])
   textId                 String    @id
   item                   LessonItem @relation(fields: [textId], references: [id], onDelete: Cascade)
   draftVersion            Int       @default(1)
@@ -481,6 +491,7 @@ model WordOccurrence {
 }
 
 model TextVocabularyEntry {
+  originId        String?
   id           String        @id @default(cuid())
   textId       String
   workspace    TextWorkspace @relation(fields: [textId], references: [textId], onDelete: Cascade)

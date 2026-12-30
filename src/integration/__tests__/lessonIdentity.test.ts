@@ -28,7 +28,8 @@ describe('transactional lesson creation and stable ordered text identities', () 
     const swap = await api(`/lessons/${lesson.id}`, 'PATCH', { items: [{ id: b.id }, { id: a.id }] });
     assert.equal(swap.status, 200);
     assert.deepEqual(swap.body.lesson.items.map((i: any) => [i.id, i.order, i.text]), [[b.id, 0, 'Beta.'], [a.id, 1, 'Alpha.']]);
-    const removed = await api(`/lessons/${lesson.id}`, 'PATCH', { items: [{ id: a.id }] });
+    assert.equal((await api(`/lessons/${lesson.id}`, 'PATCH', { items: [{ id: a.id }] })).status, 409);
+    const removed = await api(`/lessons/${lesson.id}`, 'PATCH', { removedItemId: b.id, items: [{ id: a.id }] });
     assert.equal(removed.status, 200);
     assert.ok((await prisma.lessonItem.findUniqueOrThrow({ where: { id: b.id } })).archivedAt);
     assert.equal((await prisma.lessonVocabularyEntry.findUniqueOrThrow({ where: { id: historical.id } })).sourceItemId, b.id);

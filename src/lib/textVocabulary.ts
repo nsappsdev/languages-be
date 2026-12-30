@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { lockText } from './authoringTransaction';
 import { TextWorkspaceError } from './textWorkspaces';
 import { ReaderReleaseError } from './readerRelease';
+import { legacyRemovalIds } from './publicationVocabulary';
 import { assertNonOverlappingRanges, resolveVocabularyRange } from './vocabularyRanges';
 
 /**
@@ -54,18 +56,32 @@ async function changeVocabulary(prisma: PrismaClient, params: {
     }
     assertNonOverlappingRanges(words, [...selected.values()]);
     const entries = [];
+    const removed = new Set(workspace.removedVocabularyIds);
+    const legacy = params.changes.some(c => !c.selected || (removed.size && existing.some(e => !e.selected && e.occurrenceId === c.occurrenceId)))
+      ? await legacyRemovalIds(tx, alignment, existing, words) : undefined;
     for (const change of params.changes) {
       const previous = existing.find(entry => entry.occurrenceId === change.occurrenceId);
       if (!previous && !change.selected) continue;
       const endOccurrenceId = change.selected ? selected.get(change.occurrenceId)!.endOccurrenceId : previous!.endOccurrenceId;
+      const newRange = previous && previous.endOccurrenceId !== endOccurrenceId;
+      if (newRange && previous.selected)
+        throw new ReaderReleaseError(422, 'Remove the existing word or phrase before changing its range.');
+      if (previous) {
+        for (const origin of [previous.originId ?? previous.id, legacy?.get(change.occurrenceId)]) {
+          if (!origin) continue;
+          if (!change.selected) removed.add(origin);
+          else if (!newRange) removed.delete(origin);
+        }
+      }
       const entry = await tx.textVocabularyEntry.upsert({
         where: { alignmentId_occurrenceId: { alignmentId: alignment.id, occurrenceId: change.occurrenceId } },
         create: { textId: params.textId, alignmentId: alignment.id, occurrenceId: change.occurrenceId, endOccurrenceId, selected: true },
-        update: { selected: change.selected, endOccurrenceId, archivedAt: null },
+        update: { selected: change.selected, endOccurrenceId, archivedAt: null,
+          ...(newRange ? { originId: randomUUID(), recordingId: null } : {}) },
       });
       // A different phrase is a different meaning. Never reuse a single word's translation accidentally.
       // Historical publications and their translations remain immutable.
-      if (previous && previous.endOccurrenceId !== endOccurrenceId) {
+      if (newRange) {
         await tx.textVocabularyTranslation.deleteMany({ where: { entryId: entry.id } });
         // Drop only the draft link. The immutable file may still be published.
         await tx.wordClip.deleteMany({ where: { entryId: entry.id } });
@@ -79,12 +95,12 @@ async function changeVocabulary(prisma: PrismaClient, params: {
       }
       entries.push(await tx.textVocabularyEntry.findUniqueOrThrow({ where: { id: entry.id }, include: { translations: true } }));
     }
-    await tx.textWorkspace.update({ where: { textId: params.textId }, data: { draftVersion: { increment: 1 }, approvedTextReleaseId: null } });
+    await tx.textWorkspace.update({ where: { textId: params.textId }, data: { removedVocabularyIds: [...removed], draftVersion: { increment: 1 }, approvedTextReleaseId: null } });
     return entries;
   }, { timeout: 60000 });
 }
 
-export async function setSelection(prisma: PrismaClient, params: { textId: string; alignmentId: string; changes: SelectionChange[] }) {
+export async function setSelection(prisma: PrismaClient, params: { textId: string; alignmentId: string; expectedDraftVersion?: number; changes: SelectionChange[] }) {
   return changeVocabulary(prisma, params);
 }
 
@@ -102,16 +118,17 @@ export interface TranslationInput {
 }
 
 /**
- * Full replacement of the translation set for exactly one entry. Never
- * touches any other text's or entry's translations.
+ * Update supplied translations only. Omitted languages and examples survive.
  */
 export async function setTranslations(
   prisma: PrismaClient,
-  params: { entryId: string; textId: string; translations: TranslationInput[] },
+  params: { entryId: string; textId: string; expectedDraftVersion?: number; translations: TranslationInput[] },
 ) {
   return prisma.$transaction(async (tx) => {
     await lockText(tx, params.textId);
     const workspace = await tx.textWorkspace.update({ where: { textId: params.textId }, data: { draftVersion: { increment: 1 }, approvedTextReleaseId: null } });
+    if (params.expectedDraftVersion !== undefined && params.expectedDraftVersion !== workspace.draftVersion - 1)
+      throw new ReaderReleaseError(409, 'The draft changed. Reload before saving a translation.');
     const entry = await tx.textVocabularyEntry.findFirst({ where: { id: params.entryId, textId: params.textId } });
     if (!entry || entry.archivedAt || entry.alignmentId !== workspace.currentAlignmentId) {
       throw new TextWorkspaceError('ENTRY_NOT_FOUND', 'Vocabulary entry does not belong to this text');
@@ -122,15 +139,14 @@ export async function setTranslations(
       throw new TextWorkspaceError('DUPLICATE_LANGUAGE', 'Each language may only appear once per entry');
     }
 
-    await tx.textVocabularyTranslation.deleteMany({ where: { entryId: params.entryId } });
-    if (params.translations.length) {
-      await tx.textVocabularyTranslation.createMany({
-        data: params.translations.map((t) => ({
-          entryId: params.entryId,
-          languageCode: t.languageCode === 'am' ? 'hy' : t.languageCode,
-          translation: t.translation,
-          usageExample: t.usageExample ?? null,
-        })),
+    for (const input of params.translations) {
+      const languageCode = input.languageCode === 'am' ? 'hy' : input.languageCode;
+      const data = { translation: input.translation.trim(), usageExample: input.usageExample };
+      if (!data.translation) throw new ReaderReleaseError(422, 'Enter a translation or explicitly remove the selection.');
+      if (languageCode === 'hy') await tx.textVocabularyTranslation.deleteMany({ where: { entryId: entry.id, languageCode: 'am' } });
+      await tx.textVocabularyTranslation.upsert({
+        where: { entryId_languageCode: { entryId: entry.id, languageCode } },
+        create: { ...data, entryId: entry.id, languageCode }, update: data,
       });
     }
 
