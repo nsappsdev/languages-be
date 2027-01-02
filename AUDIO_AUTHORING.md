@@ -1,12 +1,12 @@
 # Text authoring and publication
 
-One ordered `LessonItem` is one text. `TextContentRevision` is authoritative. The admin saves the source, reviews sentence breaks and prepares separate ElevenLabs sentence recordings. The admin selects aligned words and phrases, adds contextual Armenian translations, prepares missing audio and clicks **Publish** or **Update published lesson**. Repeated words have independent selections, translations and audio. Removing a text archives the item.
+Each ordered `LessonItem` is one text. Saving the source creates a `TextContentRevision` and an immediately usable word map. Review sentence breaks, select words or phrases, and add Armenian translations in any order that keeps each phrase within one unit. Prepare sentence recordings and missing vocabulary clips before publishing. See the [editing and recovery guide](docs/sentence-first-authoring.md).
 
-There is no visible approval stage. `TextRelease` and `LessonPublication` remain immutable internally so existing mobile sessions are isolated from edits. Unchanged texts reuse their release identity on a lesson update, preserving their learner state. Unpublish withdraws all versions of a lesson. Lesson visibility is derived exclusively from `currentPublicationId`.
+**Publish** or **Update published lesson** creates an immutable snapshot for the learner. Existing reader sessions keep their original publication. Unpublishing withdraws every version of the lesson. Removing a text archives the item. There is no separate approval stage.
 
 ## Lesson authoring defaults
 
-Apply `20261230150000_lesson_split_punctuation` and `20261230160000_vocabulary_audio_mode` and `20261230233000_preserve_vocabulary`, then regenerate Prisma Client before updating the API and worker. Deploy the backend before the admin.
+Apply `20261230150000_lesson_split_punctuation`, `20261230160000_vocabulary_audio_mode` and `20261230233000_preserve_vocabulary`, then regenerate Prisma Client before updating the API and worker. Deploy the backend before the admin.
 
 Admins can update the global defaults through `PATCH /api/settings`. New texts use `lessonSplitPunctuation` (default `.,:;`) in addition to natural sentence endings. The workspace returns `automaticSentenceEndOffsets` for an optional preview. Saving settings leaves existing breaks and recordings intact.
 
@@ -26,15 +26,15 @@ Use `GET .../vocabulary/audio-plan?useDefaults=true` to review the mode, voice a
 
 Each paid occurrence is saved separately. If a request fails, review the reported word and any possible charge before approving a new plan for the remaining clips. Saving settings, preparing narration and publishing never initiate paid word requests. Saved cuts, manual trims and standalone pronunciations follow retained words across sentence retakes.
 
-## Sentence audio (2026-11-11)
+## Sentence audio
 
-Apply migration `20261110100000_sentence_audio` and regenerate Prisma Client before starting the updated API/worker. New narration jobs generate each reviewed sentence separately, persist each result, and assemble the canonical narration from exact PCM samples. Real character timings are rebased onto that timeline; missing/invalid alignment still requires review.
+A text defaults to 5,000 characters. Settings can raise that limit to 20,000. Each speech request is still limited to 5,000 characters. Split longer units before generating.
 
-`SentenceAudio` reuses matching requests within a text, by sentence wording, language, voice, synthesis settings and occurrence among identical lines. Moving a sentence or changing its neighbors does not change its recording. Older context-based recordings are still recognized. The lesson limit is configurable up to 20,000 characters. The 5,000-character speech request limit applies to each sentence separately. A single sentence can be explicitly regenerated. Completed recordings survive a later failure; uncertain provider outcomes require review before explicit regeneration. Existing queued full-narration jobs remain supported.
+Each new sentence request sends the unit alone. The route chooses an explicit `voiceProfileId`, then the previous narration job’s voice for this text, then `ELEVENLABS_DEFAULT_VOICE_ID`. The [speech adapter](src/lib/elevenLabsNarration.ts) requests timestamped `eleven_multilingual_v2` speech in `wav_24000` format. Defaults are stability 0.5, similarity boost 0.75, style 0, speed 1 and speaker boost on.
 
-Same-content-revision regeneration carries forward matching vocabulary selections, translations and recording associations. Sentence boundaries cannot split selected phrases. Published texts keep schema version 2 and add optional `narrationSource: "SENTENCES"` plus full recorded sentence bounds for compatible mobile replay. Existing published releases and assets are retained.
+The [recording lookup](src/lib/sentenceNarration.ts) matches the wording, language, voice, model, format, settings version and take within the same text. [Take assignment](src/lib/sentenceTakes.ts) reserves surviving identical units first. Changing a neighbor does not invalidate its recording. A failed unit can be retried independently. Inspect provider history for an uncertain outcome before explicitly regenerating that unit.
 
-See [the session record](docs/session-2026-11-11.md) for validation and companion-client behavior.
+New jobs keep each sentence WAV separately and map it to a virtual timeline. The narration descriptor has no combined audio asset. Older full recordings and their timing repair remain supported. See [reader compatibility](#reader-compatibility) for publication formats.
 
 ### Sentence endpoint rounding (2026-11-16)
 
@@ -116,7 +116,7 @@ npm run timings:backfill -- --apply
 npm run timings:backfill -- --apply --text-id=TEXT_ID
 ```
 
-Verification: 65 unit tests and all 59 backend integration tests passed, including
+The November 2026 verification covered 65 unit tests and 59 integration tests, including
 new/legacy recordings, bounded paid recovery, stale drafts, immutable publication
 and translation/clip preservation. Admin: 77 tests, lint, TypeScript and a
 production build passed. All automated provider calls are mocked.
@@ -165,7 +165,7 @@ The browser receives authenticated audio blobs, never provider credentials. Ther
 
 ## API
 
-All paths below are under `/api`. Authoring endpoints require an admin bearer token.
+All paths below are under `/api`. Authoring endpoints require an admin bearer token. The [Swagger definition](src/swagger/swagger.ts) is served at `/docs`.
 
 - `POST /lessons`: `{ title, description?, items: [{ text }, ...] }`. Creates lesson, stable item identities, workspaces and initial revisions in one transaction. Array order is text order. No audio job is created.
 - `PATCH /lessons/:id`: `{ title?, description?, items?: [{ id }, ...], removedItemId? }`. Reordering must retain all active items. To archive one text, omit it and send its ID as `removedItemId`. It does not edit text. Unknown, foreign or duplicate IDs are rejected. At least one item must remain.
@@ -174,11 +174,14 @@ All paths below are under `/api`. Authoring endpoints require an admin bearer to
 - `POST .../texts/:textId/content-revisions` accepts `{ text, sourceLanguage?, expectedDraftVersion?, sentenceEndOffsets? }`. Inline edits send the updated source and reviewed breaks together. A stale draft returns 409. Byte-identical saves are no-ops. The new alignment carries forward vocabulary whose word or phrase still matches and explanations for intact sentences. Saving never requests speech.
 - Saving an edit that would lose a selected word or change part of a phrase returns 422 and rolls back the edit. Remove that selection explicitly before changing its text. Sentence splits, joins and retakes retain matching translations and audio assets, including cuts and manual trims. The narration timeline can change independently. Publication still requires valid timing and audio and rejects missing published selections without a recorded removal.
 - `POST .../texts/:textId/vocabulary/restore` accepts `{ expectedDraftVersion }` and returns `{ restoredCount }`. For older drafts with missing vocabulary, this copies matching selections, translations and saved recordings from the latest earlier alignment with more selections. It skips occupied ranges and recorded removals. Check the results before publishing. A stale draft or active job returns 409. No recoverable matches returns 422.
-- `POST .../texts/:textId/narration-jobs`: `{ contentRevisionId, voiceProfileId?, sentenceEndOffsets?, regenerateSentenceIndex?, expectedDraftVersion? }` with `Idempotency-Key`. Explicitly queues sentence generation and assembled narration, invalidating the current draft audio until completion. Reviewed offsets refer to the full saved source; the regeneration index is zero-based. Same key/payload returns the same job. One active narration job per text. Same-revision vocabulary associations are restored against the new successful alignment.
-- `GET /admin/audio-jobs/:jobId`: durable narration progress/error.
+- `PUT .../texts/:textId/sentences` saves `{ contentRevisionId, expectedDraftVersion, sentenceEndOffsets }` without generating audio. Offsets are exclusive ends in the saved string. The last end must equal the string length.
+- `PUT .../texts/:textId/sentences/:sentenceId/explanation` saves or clears a [sentence explanation](docs/admin-sentence-explanations.md).
+- `POST .../texts/:textId/narration-jobs` accepts `{ contentRevisionId, voiceProfileId?, sentenceEndOffsets?, sentenceIndex?, regenerateSentenceIndex?, expectedDraftVersion? }` and an `Idempotency-Key` header. Use one zero-based index for a first take or a retake, never both. Omit both to fill gaps. Replaying the same key and payload returns the existing job.
+- `GET /admin/audio-jobs/:jobId` returns progress and errors. `POST /admin/audio-jobs/:jobId/retry` retries an eligible failed job. Check the individual unit’s error before requesting a replacement.
+
 - `GET .../texts/:textId/occurrences`: current aligned sentences and occurrences, translations and verified current clips.
 - `PATCH .../texts/:textId/selection`: `{ alignmentId, expectedDraftVersion?, changes: [{ occurrenceId, selected }] }`.
-- `PATCH .../texts/:textId/vocabulary/:entryId`: `{ expectedDraftVersion?, translations: [{ languageCode: "hy", translation }] }`. Historical `am` input is normalized to `hy`. Every selected occurrence requires a nonblank Armenian translation; other languages alone do not satisfy readiness.
+- `PATCH .../texts/:textId/vocabulary/:entryId`: `{ expectedDraftVersion?, translations: [{ languageCode: "hy", translation }] }`. Historical `am` input is normalized to `hy`. A selected occurrence needs a nonblank Armenian translation for publication. Updates preserve other languages.
 - `GET .../texts/:textId/readiness`: both `canPublish` and `readyForPublication` require all selected words to have translations and valid saved audio. Zero selected learning words is allowed.
 - `POST /admin/lessons/:lessonId/publish`: no body, or `{}`. Client-supplied release IDs are rejected.
 - `POST /admin/lessons/:lessonId/unpublish`: no body, or `{}`.
@@ -191,14 +194,18 @@ The transaction has a 60-second timeout. A timeout/failure leaves the previous p
 
 ## Reader compatibility
 
-The current schema-version-2 contract remains unchanged:
+The [publisher](src/lib/lessonPublication.ts) emits manifest version 3 if any text uses sentence-only narration. Those texts have a `kind: "sentences"` descriptor and one authenticated asset per sentence. A lesson containing only full-track texts uses version 2. The reader supports both, including a mixed version 3 lesson.
+
+Learner routes under `/api` include
 
 - `GET /learner/lessons`, `GET /learner/lessons/:lessonId/manifest`
 - `GET /learner/publications/:publicationId` for pinned versions
 - `GET /learner/audio-assets/:assetId/content?publicationId=...`, authenticated and supporting byte ranges
 - `PUT /learner/word-state`, `PUT /learner/reader-progress`, `GET /learner/words`
 
-Draft changes leave previous publications and their audio intact. An unchanged text's release and state survive metadata updates and edits to another text. Repetition counts, selection rules, authenticated source caching and text-scoped Library behavior remain compatible. The 2026-10-15 playback update prepares a continuous local track with the admin-configured repetition gap; see [mobile playback documentation](../mobile/README.md#smooth-repetition-playback).
+Unchanged texts and explanation-only edits reuse the text release and reading position. On a new text release, matched word statuses carry over from the preceding publication, even after withdrawal. Reading position is scoped to the release. Missing published selections without recorded removals can still block publication with `VOCABULARY_LOSS` after ordinary readiness checks pass. A deliberately vocabulary-free lesson can publish.
+
+See [mobile playback](https://github.com/nsappsdev/languages-mobile/blob/main/docs/sentence-first-playback.md) for the distinction between narration, saved pronunciations and practice repeats.
 
 ## Migration and retained historical data
 
@@ -206,185 +213,30 @@ Draft changes leave previous publications and their audio intact. An unchanged t
 
 The migration is repeatable and has been verified on a fresh local PostgreSQL database seeded with legacy, archived and modern texts plus learner history. Runtime no longer uses the legacy audio/timing fields. Their columns remain, with defaults for new items, so archived values are preserved. `LessonItem.text` remains an initial bootstrap mirror and is not updated by text editing. `Lesson.status` remains a historical column and is ignored for visibility. `TextWorkspace.approvedTextReleaseId` remains as a historical pointer; there is no approval endpoint.
 
-Retain `LessonVocabularyEntry`, `LessonVocabularyTranslation`, `LearnerLessonVocabularyEntry`, `LearnerVocabularyReviewDecision`, and `LearnerProgressEvent`. Their runtime authoring/legacy vocabulary endpoints have been removed. Existing data has not been inventoried on production because this task explicitly forbids production access. Before any drop, an operator should take a backup, inventory table counts and relationships, export orphaned and active entries and their learner states, and decide on an explicit archival or migration policy. Do not infer occurrence identity from spelling alone. No automatic deletion of production text, learner history, or audio is part of this change.
+Retain `LessonVocabularyEntry`, `LessonVocabularyTranslation`, `LearnerLessonVocabularyEntry`, `LearnerVocabularyReviewDecision`, and `LearnerProgressEvent`. Their runtime authoring/legacy vocabulary endpoints have been removed. Before any drop, an operator should take a backup, inventory table counts and relationships, export orphaned and active entries and their learner states, and decide on an explicit archival or migration policy. Do not infer occurrence identity from spelling alone. No automatic deletion of production text, learner history, or audio is part of this change.
 
 ## Local verification
 
-Use a fresh local migration database and a **separate** local integration database whose database name contains `disposable`. Integration tests reject remote hosts and non-disposable names. Set `DATABASE_URL` explicitly; never reuse deployment credentials.
+Create a new empty PostgreSQL database on localhost first. Use a dedicated test account and replace the example connection string below. The [test guard](src/integration/__tests__/helpers/testDbGuard.ts) requires a loopback host and a database name containing `disposable` and excluding `prod`. The subshell keeps the test settings separate from your development environment.
 
 ```sh
-npm run prisma:generate
-npm run build
-npm test
-# Against the two explicitly configured local databases:
-npx prisma migrate deploy
-npx prisma migrate status
-# Against only the disposable integration database:
-ELEVENLABS_API_KEY=synthetic-test-only ELEVENLABS_DEFAULT_VOICE_ID=synthetic-test-only AUDIO_WORKER_ENABLED=false node --test --test-concurrency=1 dist/integration/__tests__/*.test.js
+(
+  set -e
+  export DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:5432/lezoo_disposable
+  export AUDIO_AUTHORING_STORAGE_ROOT="$(mktemp -d)"
+  export READER_FONT_STORAGE_ROOT="$(mktemp -d)"
+  export ELEVENLABS_API_KEY=synthetic-test-only
+  export ELEVENLABS_DEFAULT_VOICE_ID=synthetic-test-only
+  export AUDIO_WORKER_ENABLED=false
+  npm run prisma:generate
+  npx prisma migrate deploy
+  npx prisma migrate status
+  npm test
+  node --test --test-concurrency=1 dist/integration/__tests__/*.test.js
+)
 ```
 
-Tests use an explicitly synthetic ElevenLabs fetch mock which rejects all non-loopback network requests other than intercepted provider calls. Real provider calls are zero. Keep real keys out of test environments. Admin checks: `npm test`, `npm run lint`, `npm run build`, `npx tsc --noEmit`. Mobile checks: `npm test`, `npm run lint`, `npx tsc --noEmit`.
-
-Deployment is not performed by this refactor. Apply and verify the backfill before starting the new runtime. Retired speech/translation-provider credentials may be removed from CI and deployment environments; the current example and workflow no longer reference them. Keep all ElevenLabs, audio worker/storage and email configuration listed above.
-
-## Merge and rollout notes — 2026-10-15
-
-The backend, admin, and mobile changes are prepared on matching
-`feat/elevenlabs-authoring-smooth-repetition` branches in their independent
-repositories. Deploy the backend migration/runtime before the corresponding
-admin. The mobile repetition correction requires a new mobile build; backend
-publication contracts remain compatible with the existing reader.
-
-The backend container runs `prisma migrate deploy` before starting. Keep
-`ELEVENLABS_API_KEY`, `ELEVENLABS_DEFAULT_VOICE_ID`, and the persistent private
-audio directory configured. The backend and admin deployment workflows trigger
-on `main` or explicit workflow dispatch, not feature-branch pushes.
-
-`deploy/docker-compose.yml`, `deploy/Caddyfile`, and `deploy/nginx.conf` preserve
-the reviewed workspace deployment templates inside this repository. The workspace
-root is not a Git repository. These templates are not installed automatically by
-this change. Caddy is the current `/admin` configuration; the nginx template is
-the older `/languages/admin` alternative and must match the admin build's base
-path if used. Retain existing audio files when removing obsolete public mounts
-and routes. The deployment workflow already supplies the private audio compose
-override; do not overwrite a server's site-specific configuration blindly.
-
-Verification completed during this work: backend 55 unit and 13 integration
-tests plus build and migration/backfill checks; admin 33 tests, lint, TypeScript,
-and production build; mobile 71 tests, lint, and TypeScript after the consonant
-boundary correction. Browser playback was checked with a real 448-word story.
-Exactly one real ElevenLabs request was separately approved for that local
-story; all automated tests used mocks. Local preview databases, recordings,
-provider responses, and credentials are not part of these commits. No production
-deployment or data mutation has been performed.
-
-## Historical refactor verification report — 2026-10-14
-
-At this verification checkpoint, all changes were local and uncommitted. No reset, merge, push, deployment, or production database operation had been performed. The three repositories were clean before editing and were on these original branches and HEADs:
-
-| Repository | Branch | HEAD |
-| --- | --- | --- |
-| backend | `fix/audio-authoring-deployment` | `9424cc111f4ac3c7822931e4f4caee9e28a97045` |
-| admin | `refactor/text-audio-library` | `7d1c3d08b01e8c47fafd9893b5e12e26063cddb2` |
-| mobile | `fix/mobile-private-audio-playback` | `37c07680b92c5115d8fd50e5deb851130f06ef62` |
-
-Mobile source was unchanged at this checkpoint; the subsequent repetition work is documented in the mobile README. Workspace-level `docker-compose.yml`, `infra/Caddyfile`, `infra/nginx.conf`, and the two historical mobile-refactor planning documents were updated outside these independent repositories. The historical plans point to this document as the current workflow. Old audio files were preserved; public serving and the public-volume mapping were removed. The compose file configures persistent private audio storage and the narration worker.
-
-### Exact files removed
-
-Paths below are relative to their repository. Backend (15 files):
-
-```text
-src/lib/__tests__/audioTranscription.test.ts
-src/lib/__tests__/lessonItemReconciliation.test.ts
-src/lib/__tests__/lessonTimingAlignment.test.ts
-src/lib/__tests__/openaiTranslations.test.ts
-src/lib/__tests__/vocabularyIngestion.test.ts
-src/lib/audioStorage.ts
-src/lib/audioTranscription.ts
-src/lib/lessonItemReconciliation.ts
-src/lib/lessonTimingAlignment.ts
-src/lib/openaiTranscription.ts
-src/lib/openaiTranslations.ts
-src/lib/vocabularyIngestion.ts
-src/routes/lessonVocabulary.ts
-src/routes/media.ts
-src/scripts/tmpBenchmarkTimingProviders.ts
-```
-
-Admin (12 files):
-
-```text
-app/(dashboard)/dashboard/more/timing-benchmark-temp/page.tsx
-components/lesson-text/ReaderPublication.tsx
-components/lesson-text/__tests__/ReaderPublication.test.tsx
-hooks/useLessonVocabularyMutations.ts
-lib/lessonMissingTranslationsCsv.test.ts
-lib/lessonMissingTranslationsCsv.ts
-lib/lessonTimingDraft.test.ts
-lib/lessonTimingDraft.ts
-lib/lessonTimingGrouping.test.ts
-lib/lessonTimingGrouping.ts
-lib/vocabularyCsv.test.ts
-lib/vocabularyCsv.ts
-```
-
-The `multer` and `@types/multer` dependencies and `benchmark:timings:temp` script were removed. Builds clean `dist` before compiling so deleted modules and tests cannot survive as stale JavaScript. Retained historical database migrations and plans are not active provider implementations.
-
-### Exact routes removed
-
-These routes are removed, not aliases to the new workflow:
-
-```text
-DELETE /api/lessons/:id
-DELETE /api/lessons/:lessonId/items/:itemId
-DELETE /api/lessons/:lessonId/vocabulary/:entryId
-DELETE /api/media/audio
-GET    /api/lessons/:lessonId/vocabulary
-GET    /api/me/lessons/:lessonId/vocabulary
-GET    /api/me/vocabulary/lessons
-PATCH  /api/lessons/:lessonId/items/:itemId/segments/:segmentId/timings
-PATCH  /api/lessons/:lessonId/vocabulary/:entryId
-PATCH  /api/me/lessons/:lessonId/vocabulary/:entryId
-POST   /api/admin/lessons/:lessonId/reader-publications
-POST   /api/admin/lessons/:lessonId/reader-publications/revoke
-POST   /api/admin/lessons/:lessonId/texts/:textId/clip-jobs
-POST   /api/admin/lessons/:lessonId/texts/:textId/releases
-POST   /api/lessons/:lessonId/items/:itemId/benchmark-timings-temp
-POST   /api/lessons/:lessonId/items/:itemId/transcribe-timings
-POST   /api/lessons/:lessonId/vocabulary
-POST   /api/lessons/:lessonId/vocabulary/ai-translations
-POST   /api/lessons/:lessonId/vocabulary/bulk-delete
-POST   /api/lessons/:lessonId/vocabulary/import
-POST   /api/lessons/:lessonId/vocabulary/pull-from-timings
-POST   /api/me/lessons/:lessonId/vocabulary/:entryId/review
-POST   /api/media/audio
-```
-
-Public `/media/*` static serving is also removed, including reverse-proxy routes. Text removal now archives via the ordered item list in `PATCH /api/lessons/:id`. Unpublish uses the new endpoint documented above. Old queued `EXTRACT_CLIPS` jobs remain executable for compatibility, with current-lineage validation and the same local PCM extractor; no public route creates these jobs.
-
-### Verification results
-
-| Check | Result |
-| --- | --- |
-| Backend `npm test` | 55 tests, 9 suites passed |
-| Backend `npm run build` | Passed; also rerun by `npm test` |
-| Compiled backend integration tests | 13 tests, 3 suites passed |
-| Admin `npm test` | 27 tests, 9 suites passed |
-| Admin lint, production build, `npx tsc --noEmit` | All passed |
-| Mobile `npm test` | 51 tests, 10 suites passed |
-| Mobile lint and `npx tsc --noEmit` | Both passed |
-| Prisma migration status, both local databases | 21 migrations; up to date |
-| Seeded legacy backfill and repeated SQL | Passed preservation and idempotency assertions |
-| Real-browser admin and mobile web smoke | Passed with explicitly synthetic provider audio |
-
-Integration coverage includes concurrent duplicate Publish calls, exact narration-slice clips, transaction rollback after a later text's clip extraction fails, all affected texts in readiness errors, missing Armenian translation, `NEEDS_REVIEW`, old selections, stale/quarantined clips, regeneration in progress, late narration completion, immediate learner visibility, unchanged text release/state reuse, immutable pinned sessions, authenticated/ranged audio, and Unpublish. Creation tests cover stable identities and initial revisions in the same transaction.
-
-The fresh PostgreSQL 16 cluster is isolated at `127.0.0.1:55436`. Migration verification used `languages_migration_20261014`; integration tests used the separate `languages_integration_disposable_20261014`. The migration test seeded the previous schema with legacy text, archived text, an existing authoritative revision, and vocabulary/learner history, then applied the backfill and reran its SQL. Exact UTF-8 text, IDs, order, metadata, archival state, old audio paths, existing revisions and history were preserved; no jobs or publications were created. No production data inventory was attempted.
-
-The browser smoke created a two-text lesson, confirmed per-text errors before narration, explicitly generated synthetic ElevenLabs narration, selected occurrences and saved Armenian translations, and published with one click. The lesson appeared immediately in mobile. Narration and word clips played through private authenticated delivery. Editing blocked publication; regeneration required fresh selections and clips. Republish delivered the changed text, while an already-open reader session retained the previous text and translation. The second text remained ordered and the Library remained text-scoped. Mobile browser error logs were empty.
-
-Logs and migration-fixture scripts are preserved under workspace `.local-refactor-20261014/`. Final logs include `logs/backend-unit.log`, `logs/backend-integration.log`, `logs/admin-tests.log`, `logs/admin-lint.log`, `logs/admin-build.log`, `logs/admin-typecheck.log`, `logs/mobile-test.log`, `logs/mobile-lint.log`, `logs/mobile-tsc.log`, `logs/backfill-verification.log`, `logs/migration-status.log`, and `logs/integration-migration-status.log`. Temporary smoke services and the local test cluster are stopped after verification; their files remain available.
-
-No unresolved functional defect was reproduced. One intermediate integration run competed with the smoke server's worker on the same disposable database; stopping that worker and rerunning the suite passed. Keep smoke workers stopped during integration tests. The sandbox initially prevented local PostgreSQL access and the Next.js build's local port binding; reruns with the necessary local permissions passed. Existing browser-list freshness and Expo dependency-version advisories remain. Real provider response quality and native-device playback were not exercised; the provider was mocked and mobile production code was unchanged.
-
-At that verification date publication performed local extraction in a 60-second database transaction. The 2026-10-18 standalone vocabulary flow replaces that extraction step with explicit audio preparation before publication.
-
-**Real ElevenLabs requests: 0.** Test and browser fixtures intercept the provider host and prohibit other non-loopback network access. No paid word TTS or narration was requested.
-
-### Retired deployment secrets
-
-These variables can be removed from CI and deployment secret stores; no active backend feature requires them:
-
-```text
-OPENAI_API_KEY
-DASHSCOPE_API_KEY
-DASHSCOPE_WORKSPACE_ID
-DASHSCOPE_REGION
-TIMING_TRANSCRIPTION_PROVIDER
-```
-
-The obsolete OpenAI translation endpoint was part of the removed legacy vocabulary workflow; there are no remaining unrelated OpenAI callers. Obsolete entries were removed from the local backend environment, examples, compose configuration, and workflow forwarding without printing secret values. Remote secret stores were not modified. Retain `APP_BASE_URL`, all ElevenLabs and private-audio configuration, and unrelated authentication/email/database credentials.
+The tests use synthetic provider responses. `npm test` rebuilds `dist` and runs only the library suite. The last command runs the integration suite. See the [October 2026 archive](docs/authoring-rollout-2026-10.md) for the original migration and verification report.
 
 ## Bulk vocabulary and phrases (2026-10-17)
 
@@ -392,9 +244,9 @@ The obsolete OpenAI translation endpoint was part of the removed legacy vocabula
 
 `PATCH .../selection` accepts an optional `endOccurrenceId` on each selection change. Deselecting preserves the stored range and translation. Selecting a different range requires explicit deselection first and clears the prior translations so the meaning of one word is never silently assigned to a different phrase.
 
-`POST /admin/lessons/:lessonId/texts/:textId/vocabulary/import` accepts `{ alignmentId, expectedDraftVersion, entries: [{ occurrenceId, endOccurrenceId?, translation }] }`. The occurrences response now includes `draftVersion` for the preview's concurrency check and each entry's `endOccurrenceId`. Import accepts 1–500 entries with nonblank Armenian translations, takes the lesson lock, validates the entire batch, then saves all selections and `hy` translations in one transaction. Stale previews return 409; invalid ranges return 422; overlapping ranges return 409. Other languages are preserved for unchanged ranges. Auth, text ownership, archival, and current narration/alignment checks apply exactly as in manual authoring.
+`POST /admin/lessons/:lessonId/texts/:textId/vocabulary/import` accepts `{ alignmentId, expectedDraftVersion, entries: [{ occurrenceId, endOccurrenceId?, translation }] }`. Submit at least one entry. Each trimmed translation must be 1–2,000 characters. The 5 MB JSON body limit applies. The import has no 500-entry cap. Manual selection batches accept 1–100 changes.
 
-Publication joins the existing first/last word cut boundaries into one phrase clip, checks the exact bytes and bounds, and snapshots a single reader occurrence spanning the phrase. Covered interior words are omitted only from that new reader snapshot, preventing duplicate rendering or separate repetitions. The schema-version-2 shape, occurrence anchor identity, reading settings, and private-audio contracts remain unchanged. No estimated timestamps or additional provider calls are introduced.
+The editor resolves source positions before submission. The API validates the current alignment and commits the submitted selections and Armenian translations together. A stale preview returns 409. Narration can be prepared later. The published phrase is one reader occurrence with a single clip. Its interior words stay in the source map and do not repeat individually.
 
 ## Shared vocabulary library (2026-10-17)
 
@@ -420,6 +272,8 @@ npm run vocabulary:backfill -- --apply
 The first command is a read-only inventory. The second applies idempotent indexing in batches, with one transaction per release. Run against the intended database and its existing `AUDIO_AUTHORING_STORAGE_ROOT`. It reads immutable release snapshots, verifies referenced clip bytes, skips legacy releases without snapshots, and stops on an invalid asset. It creates no files, audio jobs, provider requests, or new publications. After an interruption, correct the reported issue and rerun; completed releases are safe to revisit.
 
 ## Legacy full-track vocabulary audio (2026-10-18)
+
+This section describes older full-track clients that omit the generation mode. The current admin follows the [configured method](#lesson-authoring-defaults).
 
 After selecting words or phrases and saving Armenian translations, use **Check
 vocabulary audio**. The preview lists saved recordings to reuse and distinct
@@ -460,6 +314,8 @@ Apply both 2026-10-18 migrations before starting the updated backend and worker.
 The enum addition is a separate migration so PostgreSQL commits it before the
 new partial index uses the enum value. Existing library backfill remains
 optional and never generates audio.
+
+## Learner vocabulary activation
 
 Learners can use **Mark all as unknown** in a lesson. The authenticated
 `POST /api/learner/publications/:publicationId/activate-vocabulary` endpoint takes

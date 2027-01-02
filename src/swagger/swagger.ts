@@ -2,6 +2,33 @@ import swaggerJsdoc from 'swagger-jsdoc';
 import { config } from '../config';
 import { MAX_LESSON_TEXT_LIMIT } from '../lib/lessonTextLimit';
 
+const string = { type: 'string', minLength: 1 };
+const boolean = { type: 'boolean' };
+const index = { type: 'integer', minimum: 0 };
+const version = { type: 'integer', minimum: 1 };
+const timestamp = { type: 'string', format: 'date-time' };
+const offsets = { type: 'array', minItems: 1, maxItems: MAX_LESSON_TEXT_LIMIT, items: version };
+const draft = { contentRevisionId: string, expectedDraftVersion: version };
+const word = { occurrenceId: string, endOccurrenceId: { ...string, nullable: true } };
+const translation = { ...string, maxLength: 2000 };
+const state = { publicationId: string, textReleaseId: string, clientUpdatedAt: timestamp };
+const idempotencyKey = { name: 'Idempotency-Key', in: 'header', required: true, schema: string };
+const params = (...names: string[]) => names.map(name => ({ name, in: 'path', required: true, schema: string }));
+const textParams = params('lessonId', 'textId');
+const clipParams = params('lessonId', 'textId', 'entryId');
+const object = (properties: Record<string, unknown>, required = Object.keys(properties)) =>
+  ({ type: 'object', properties, ...(required.length ? { required } : {}) });
+const json = (schema: object) => ({ required: true, content: { 'application/json': { schema } } });
+const operation = (tag: string, summary: string, status = 200) => ({
+  tags: [tag], summary, security: [{ bearerAuth: [] }],
+  responses: { [status]: { description: status === 202 ? 'Job accepted' : summary }, 401: { description: 'Authentication required' } },
+});
+const authoring = (summary: string, request: object, queued = false) => ({
+  ...operation('Text authoring', summary, queued ? 202 : 200),
+  parameters: queued ? [...textParams, idempotencyKey] : textParams,
+  requestBody: json(request),
+});
+
 const definition = {
   openapi: '3.0.3',
   info: {
@@ -53,8 +80,8 @@ const definition = {
         required: [ 'title', 'items' ],
         additionalProperties: false,
         properties: {
-          title: { type: 'string', minLength: 2 },
-          description: { type: 'string' },
+          title: { type: 'string', minLength: 2, maxLength: 300 },
+          description: { type: 'string', maxLength: 5000, nullable: true },
           items: {
             type: 'array',
             minItems: 1,
@@ -69,7 +96,8 @@ const definition = {
           id: { type: 'string', example: 'user_123' },
           email: { type: 'string', example: 'user@email.com' },
           name: { type: 'string', example: 'Mobile Learner' },
-          role: { type: 'string', example: 'learner' }
+          role: { type: 'string', example: 'learner' },
+          emailVerified: boolean
         }
       },
       AuthResponse: {
@@ -289,7 +317,24 @@ const definition = {
         }
       }
     },
+    '/auth/google': {
+      post: { tags: ['Auth'], summary: 'Sign in with a Google ID token', requestBody: json(object({ idToken: string })),
+        responses: { 200: { description: 'Authenticated session' }, 401: { description: 'Invalid token' } } },
+    },
+    '/auth/verify-email': {
+      get: { tags: ['Auth'], summary: 'Verify an email link and return an HTML page',
+        parameters: [{ name: 'token', in: 'query', required: true, schema: string }],
+        responses: { 200: { description: 'Email verified' }, 400: { description: 'Invalid or expired token' } } },
+    },
+    '/auth/resend-verification': {
+      post: operation('Auth', 'Resend the verification email for this account'),
+    },
+    '/auth/verification-status': {
+      get: operation('Auth', 'Check email verification and resend availability'),
+    },
     '/auth/profile': {
+      patch: { ...operation('Auth', 'Update the signed-in user’s name'),
+        requestBody: json(object({ name: { ...string, minLength: 2, maxLength: 80 } })) },
       get: {
         tags: [ 'Auth' ],
         summary: 'Get current admin profile',
@@ -442,12 +487,14 @@ const definition = {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  title: { type: 'string' },
-                  description: { type: 'string' },
+                  title: { type: 'string', minLength: 2, maxLength: 300 },
+                  description: { type: 'string', maxLength: 5000, nullable: true },
+                  removedItemId: { ...string, description: 'Required when omitting one active text from items to archive it' },
                   items: {
+                    minItems: 1, maxItems: 100,
                     type: 'array',
                     items: { type: 'object', required: [ 'id' ], properties: { id: { type: 'string' } } },
-                    description: 'Ordered active text IDs; omitted texts are archived, never deleted'
+                    description: 'Reorder all active texts or omit exactly the text given by removedItemId'
                   }
                 }
               }
@@ -597,6 +644,69 @@ const definition = {
           }
         }
       }
+    },
+    '/settings': {
+      get: operation('Settings', 'Get current settings and selected font metadata for this role'),
+      patch: { ...operation('Settings', 'Update selected global settings as an administrator'),
+        description: 'Send only the changed fields. Include vocabularyVoiceId with selected_voice. A stale expectedUpdatedAt returns 409.',
+        requestBody: json(object({
+          expectedUpdatedAt: timestamp, maxLessonTextCharacters: { ...version, maximum: MAX_LESSON_TEXT_LIMIT },
+          lessonSplitPunctuation: { type: 'string', example: '.,:;' },
+          vocabularyAudioMode: { type: 'string', enum: ['cut', 'same_voice', 'selected_voice'] },
+          vocabularyVoiceId: { ...string, nullable: true }, wordRepetitionPauseMs: { ...index, maximum: 3000 },
+          libraryRevealDelayMs: { ...index, maximum: 10000 }, libraryFadeDurationMs: { ...index, maximum: 10000 },
+          libraryPlaySentenceAfterMiss: boolean, libraryPlaySentenceOnLongPress: boolean,
+          readingModes: { type: 'array', minItems: 3, maxItems: 3,
+            description: 'Supply introduction, deep_learning (Read) and teaching (Deep Learning) once each. Practice counts apply only to teaching.',
+            items: object({
+              id: { type: 'string', enum: ['introduction', 'deep_learning', 'teaching'] }, enabled: boolean,
+              displayName: { ...string, maxLength: 40 }, order: { ...index, maximum: 20 }, unknownWordEffectTypeId: string,
+              unknownWordRepetitions: { ...version, maximum: 20 }, sentenceRepetitions: { ...version, maximum: 20 },
+              repeatSentenceWhenUnknownCountAtLeast: { ...version, maximum: 20 }, repeatSentenceAfterWordPractice: boolean,
+              playbackOrder: { type: 'string', enum: ['word_practice_first', 'sentence_first'] },
+            }, ['id', 'enabled', 'displayName', 'order']) },
+          mainTextFontFamily: string, translationFontFamily: string,
+          mainTextLineHeight: { type: 'number', minimum: 1, maximum: 2.5 },
+          translationLineHeight: { type: 'number', minimum: 1, maximum: 2.5 },
+          translationFontSize: { type: 'integer', minimum: 6, maximum: 24 },
+          translationFontMinSize: { type: 'integer', minimum: 6, maximum: 20 },
+          translationFontMaxSize: { type: 'integer', minimum: 6, maximum: 24 },
+          translationLetterSpacingMin: { type: 'number', minimum: -2, maximum: 4 },
+          translationLetterSpacingMax: { type: 'number', minimum: -2, maximum: 4 },
+          mainTextFontId: { ...string, nullable: true }, translationFontId: { ...string, nullable: true },
+          mainTextFontSize: { type: 'integer', minimum: 12, maximum: 32 },
+          translationGap: { ...index, maximum: 32 }, readingRowGap: { ...index, maximum: 48 },
+          updatePolicyEnabled: boolean, minAndroidBuildNumber: index, latestAndroidBuildNumber: index,
+          minIosBuildNumber: index, latestIosBuildNumber: index, androidStoreUrl: { type: 'string' },
+          iosStoreUrl: { type: 'string' }, updateMessage: { ...string, maxLength: 240 },
+        }, [])) },
+    },
+    '/admin/effect-types': {
+      get: operation('Settings', 'List reading effects'),
+      post: { ...operation('Settings', 'Create a named effect type', 201),
+        requestBody: json(object({ name: { ...string, maxLength: 100 } })) },
+    },
+    '/admin/reader-fonts': {
+      get: operation('Settings', 'List reader font faces and usage'),
+      post: { ...operation('Settings', 'Upload a reader font', 201),
+        requestBody: json(object({ label: { ...string, maxLength: 100 }, fileName: { ...string, maxLength: 200 },
+          base64: { type: 'string', format: 'byte' } })) },
+    },
+    '/admin/reader-fonts/{fontId}': {
+      patch: { ...operation('Settings', 'Rename, archive or restore a font'), parameters: params('fontId'),
+        requestBody: json(object({ label: { ...string, maxLength: 100 }, archived: boolean }, [])) },
+    },
+    '/reader-fonts/{fontId}/content': {
+      get: { ...operation('Reader', 'Download a reader font'), parameters: params('fontId') },
+    },
+    '/admin/audio-assets/{assetId}/content': {
+      get: { ...operation('Text authoring', 'Stream private draft audio with optional byte ranges'), parameters: params('assetId') },
+    },
+    '/admin/audio-jobs/{jobId}': {
+      get: { ...operation('Text authoring', 'Check audio job progress and failures'), parameters: params('jobId') },
+    },
+    '/admin/audio-jobs/{jobId}/retry': {
+      post: { ...operation('Text authoring', 'Retry an eligible failed job', 202), parameters: params('jobId') },
     },
     '/admin/vocabulary': {
       get: {
@@ -757,35 +867,56 @@ const definition = {
     },
     '/admin/lessons/{lessonId}/texts/{textId}/content-revisions': {
       post: {
-        tags: [ 'Text authoring' ],
-        summary: 'Save authoritative text; invalidate narration, alignment and selections',
-        security: [ { bearerAuth: [] } ],
-        parameters: [
-          { name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } },
-          { name: 'textId', in: 'path', required: true, schema: { type: 'string' } }
-        ],
-        responses: {
-          '200': { description: 'Success' },
-          '401': { description: 'Authentication required' },
-          '403': { description: 'Admin access required' }
-        }
-      }
+        ...authoring('Save source text and optional reviewed boundaries', object({
+          text: { ...string, maxLength: MAX_LESSON_TEXT_LIMIT }, sourceLanguage: { ...string, minLength: 2, maxLength: 10 },
+          expectedDraftVersion: index, sentenceEndOffsets: offsets,
+        }, ['text'])),
+        responses: { 200: { description: 'Unchanged revision' }, 201: { description: 'Saved revision' },
+          409: { description: 'Draft changed' }, 422: { description: 'Invalid boundaries or selection would be lost' } },
+      },
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/sentences': {
+      put: authoring('Save sentence breaks without generating speech', object({ ...draft, sentenceEndOffsets: offsets })),
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/sentences/{sentenceId}/explanation': {
+      put: {
+        ...authoring('Save an explanation or clear it with blank text', object({
+          ...draft, sentenceId: string, explanation: { type: 'string', maxLength: 5000 }, showToLearners: { ...boolean, default: false },
+        }, [...Object.keys(draft), 'sentenceId', 'explanation'])),
+        parameters: params('lessonId', 'textId', 'sentenceId'),
+      },
     },
     '/admin/lessons/{lessonId}/texts/{textId}/narration-jobs': {
       post: {
-        tags: [ 'Text authoring' ],
-        summary: 'Explicitly request ElevenLabs narration; Idempotency-Key required',
-        security: [ { bearerAuth: [] } ],
-        parameters: [
-          { name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } },
-          { name: 'textId', in: 'path', required: true, schema: { type: 'string' } }
-        ],
-        responses: {
-          '200': { description: 'Success' },
-          '401': { description: 'Authentication required' },
-          '403': { description: 'Admin access required' }
-        }
-      }
+        ...authoring('Queue sentence generation', object({ ...draft, voiceProfileId: string, sentenceEndOffsets: offsets,
+          sentenceIndex: index, regenerateSentenceIndex: index }, ['contentRevisionId']), true),
+        description: 'Use one zero-based index for a first take or replacement. Omit both indices to fill missing units.',
+      },
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/timing-repair-jobs': {
+      post: authoring('Repair existing audio timings without new speech', object({
+        ...draft, expectedDraftVersion: index, sentenceIndex: index,
+      }, Object.keys(draft)), true),
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/import': {
+      post: authoring('Import selected words, phrases and Armenian translations atomically', object({
+        alignmentId: string, expectedDraftVersion: version,
+        entries: { type: 'array', minItems: 1, items: object({ ...word, translation }, ['occurrenceId', 'translation']) },
+      })),
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/{entryId}/clip': {
+      get: { ...operation('Text authoring', 'Get source audio, current edit and cut limits'), parameters: clipParams },
+      put: { ...operation('Text authoring', 'Apply a trim or a successful pronunciation preview'), parameters: clipParams,
+        requestBody: json({ oneOf: [
+          object({ mode: { type: 'string', enum: ['trim'] }, expectedDraftVersion: version, startSample: index, endSample: version }),
+          object({ mode: { type: 'string', enum: ['speech'] }, expectedDraftVersion: version, jobId: string }),
+        ] }) },
+    },
+    '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/{entryId}/clip/previews': {
+      post: { ...operation('Text authoring', 'Request a paid pronunciation preview', 202),
+        parameters: [...clipParams, idempotencyKey],
+        requestBody: json(object({ expectedDraftVersion: version, pronunciation: { ...string, maxLength: 300 },
+          voiceId: { ...string, maxLength: 200 } }, ['expectedDraftVersion', 'pronunciation'])) },
     },
     '/admin/lessons/{lessonId}/texts/{textId}/occurrences': {
       get: {
@@ -805,6 +936,9 @@ const definition = {
     },
     '/admin/lessons/{lessonId}/texts/{textId}/selection': {
       patch: {
+        requestBody: json(object({ alignmentId: string, expectedDraftVersion: version,
+          changes: { type: 'array', minItems: 1, maxItems: 100, items: object({ ...word, selected: boolean }, ['occurrenceId', 'selected']) },
+        }, ['alignmentId', 'changes'])),
         tags: [ 'Text authoring' ],
         summary: 'Select learning occurrences',
         security: [ { bearerAuth: [] } ],
@@ -837,6 +971,9 @@ const definition = {
     },
     '/admin/lessons/{lessonId}/texts/{textId}/vocabulary/{entryId}': {
       patch: {
+        requestBody: json(object({ expectedDraftVersion: version, translations: { type: 'array', minItems: 1, maxItems: 20,
+          items: object({ languageCode: { ...string, minLength: 2, maxLength: 10 }, translation,
+            usageExample: { type: 'string', maxLength: 2000 } }, ['languageCode', 'translation']) } }, ['translations'])),
         tags: [ 'Text authoring' ],
         summary: 'Save contextual translations; Armenian language code is hy',
         security: [ { bearerAuth: [] } ],
@@ -852,42 +989,56 @@ const definition = {
         }
       }
     },
+    '/learner/publications/{publicationId}': {
+      get: { ...operation('Reader', 'Open a pinned publication while it remains accessible'), parameters: params('publicationId') },
+    },
+    '/learner/word-state': {
+      put: { ...operation('Reader', 'Update one learning occurrence'),
+        requestBody: json(object({ ...state, occurrenceId: string, status: { type: 'string', enum: ['NEW', 'LEARNING', 'LEARNED'] } })) },
+    },
+    '/learner/reader-progress': {
+      put: { ...operation('Reader', 'Save reading position for one text release'),
+        requestBody: json(object({ ...state, lastSample: index, completed: boolean })) },
+    },
+    '/learner/words': {
+      get: operation('Reader', 'List published learning occurrences with learner status and available preferred clips'),
+    },
     '/learner/lessons': {
       get: {
-        tags: [ 'Text authoring' ],
+        tags: [ 'Reader' ],
         summary: 'List current published lessons',
         security: [ { bearerAuth: [] } ],
         parameters: [],
         responses: {
           '200': { description: 'Success' },
           '401': { description: 'Authentication required' },
-          '403': { description: 'Admin access required' }
+          '404': { description: 'Unavailable or withdrawn publication or asset' }
         }
       }
     },
     '/learner/lessons/{lessonId}/manifest': {
       get: {
-        tags: [ 'Text authoring' ],
+        tags: [ 'Reader' ],
         summary: 'Load immutable reader manifest, word state and progress',
         security: [ { bearerAuth: [] } ],
         parameters: [ { name: 'lessonId', in: 'path', required: true, schema: { type: 'string' } } ],
         responses: {
           '200': { description: 'Success' },
           '401': { description: 'Authentication required' },
-          '403': { description: 'Admin access required' }
+          '404': { description: 'Unavailable or withdrawn publication or asset' }
         }
       }
     },
     '/learner/audio-assets/{assetId}/content': {
       get: {
-        tags: [ 'Text authoring' ],
+        tags: [ 'Reader' ],
         summary: 'Authenticated audio from publicationId query parameter; supports byte ranges',
         security: [ { bearerAuth: [] } ],
-        parameters: [ { name: 'assetId', in: 'path', required: true, schema: { type: 'string' } } ],
+        parameters: [...params('assetId'), { name: 'publicationId', in: 'query', required: true, schema: string }],
         responses: {
           '200': { description: 'Success' },
           '401': { description: 'Authentication required' },
-          '403': { description: 'Admin access required' }
+          '404': { description: 'Unavailable or withdrawn publication or asset' }
         }
       }
     }
