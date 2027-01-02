@@ -37,7 +37,7 @@ New appearance fields:
 | `readingRowGap` | 0–48 points between wrapped rows |
 | `expectedUpdatedAt` | Optional concurrency guard; stale save returns 409 |
 
-Minimum sizes/spacing cannot exceed their maxima, including partial PATCH requests. Selecting a custom font sets its legacy family string to `System`, so older clients keep a device-font fallback. The upgraded client loads fonts by ID and SHA identity, caches native files, and falls back to System with a notice if loading fails. Translations fit using measured glyph widths while retaining the configured minimum/maximum sizes. System accessibility font scaling remains enabled.
+Minimum sizes/spacing cannot exceed their maxima, including partial PATCH requests. Selecting a custom font sets its legacy family string to `System`, so older clients keep a device-font fallback. The upgraded client loads fonts by ID and SHA identity, caches native files, and falls back to System with a notice if loading fails. Mobile measures translation widths and adjusts spacing and font size. If the label still exceeds the full row width, it can shrink below the preferred minimum to keep the complete translation on one line. System accessibility font scaling remains enabled.
 
 ## Deployment
 

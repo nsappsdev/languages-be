@@ -1,11 +1,25 @@
-# Sentence-first authoring — 2026-11-14
+# Sentence authoring and saved vocabulary
 
-Saving source text creates its word/phrase map immediately. Selection and translation import do not depend on narration or speech timing. Vocabulary audio is extracted from each occurrence's own sentence after its recording and timing are ready; it makes no speech-provider request. Imports remain atomic for the valid, source-matched entries submitted by the admin preview; the frontend reports and omits unmatched or untranslated input rows. The 500-entry API cap is removed.
+A saved text has a word map before it has audio. The admin can select words and consecutive phrases, translate them, and import vocabulary immediately. Two identical spellings can carry different meanings and different recordings.
 
-Sentence breaks can be saved independently with `PUT /admin/lessons/:lessonId/texts/:textId/sentences`. Generation accepts `sentenceIndex` for a first recording, `regenerateSentenceIndex` for an explicit replacement, or neither to fill all missing sentence recordings. Matching recordings are reused, uncertain requests require explicit regeneration, and failed timing is reported for the specific sentence. Selections and translations survive audio or sentence-plan changes on the same source revision. A split through a selected phrase is rejected.
+## Recording a text
 
-New jobs create sentence assets and a virtual sample timeline, never a whole-text NARRATION asset. `TextNarration.assetId` is null for these metadata records. `TextAlignment.narrationId` may be null for a text-only map. Apply migration `20261114090000_sentence_first_authoring` before starting the updated backend.
+1. Review the automatic boundaries or save explicit breaks. The API uses offsets into the full saved string. A unit cannot divide a selected phrase.
+2. Queue a first take with `sentenceIndex`, a replacement with `regenerateSentenceIndex`, or omit both to fill gaps. Indices start at zero. A changed neighbor does not require a new take. Successful units remain available if another fails.
+3. Correct timing issues before preparing missing vocabulary audio. A timing repair uses the existing WAV. For an uncertain provider result, review the provider history before requesting another take.
+4. Choose the [audio method](../AUDIO_AUTHORING.md#lesson-authoring-defaults) for missing clips. An admin can also trim a single cut or replace one pronunciation after previewing it.
+5. Publish the complete lesson. Sentence-only texts use a virtual timeline with an authenticated asset per sentence. The server can still read legacy full-track recordings.
 
-New sentence-only publications use manifest version 3: `narration` contains duration/sample-rate metadata with `kind: "sentences"`; every sentence carries its own authenticated immutable asset. Publication requires every sentence recording and reliable word timing, plus translated learning selections with prepared vocabulary clips. Each clip is an exact PCM slice of its source sentence, including a lead-in before the first consonant and bounded to that sentence. Repeated spellings retain occurrence-specific delivery. A new alignment invalidates draft clips; preparing them again uses the current recordings without TTS. Existing version 2 publications and previously queued legacy narration jobs remain supported. Deploy the updated mobile reader before enabling production publication of version 3 lessons; older installed mobile builds do not understand version 3.
+## What survives an edit
 
-Validation: backend build, 58 unit tests, and 52 integration tests pass against an isolated local PostgreSQL database with all 30 migrations. Tests cover imports before audio, 501 imported occurrences, individual first generation, saved split/join plans, phrase preservation, sentence timing failures, cache/retry behavior, immutable publication, and authenticated sentence downloads. Paid speech calls were replaced by a synthetic provider in tests. Local browser playback additionally used previously saved real speech, with zero external generation calls. No production migration or deployment performed.
+| Change | Expected result |
+| --- | --- |
+| Insert, reorder or edit other sentences | Retain matched occurrences, their translations and clips. Matching intact repeated units retain their recording numbers. |
+| Split or join around a selected phrase, or retake a sentence | Reuse saved clips. Update their timing in the new narration when the audio is ready. |
+| Remove a selected word, change words inside a phrase or break through it | Reject the edit. An admin must explicitly remove the selection first. |
+| Update a translation | Keep the clip and unedited languages. |
+| Publish a new revision | Check against the prior publication, including after withdrawal. Carry matched learner word choices. A changed text release gets its own reading position. |
+
+If a previous draft already lost words, use **Restore missing words**. Recovery checks the most recent earlier alignment of the same text and language with more selected entries. It copies matching free ranges, including available translations and recordings. It skips recorded removals and occupied ranges. If no suitable history or match exists, the admin must review the original material and add the missing entries manually.
+
+See [API and verification](../AUDIO_AUTHORING.md#api), [selection mapping](../src/lib/textMap.ts), [recovery](../src/lib/restoreVocabulary.ts) and [publication safeguards](../src/lib/publicationVocabulary.ts).
